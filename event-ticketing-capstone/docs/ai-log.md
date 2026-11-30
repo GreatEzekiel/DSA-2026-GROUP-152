@@ -1,5 +1,36 @@
-
 <!-- Append Build 2 entries under their own heading so team merges stay clean -->
+
+
+
+## Build 1 — Domain Core in the Terminal
+
+### What I Asked
+
+Implement the Build 1 domain core in plain JavaScript ES modules (Node 22.13+, zero outside packages, terminal-only) covering:
+
+1. `src/domain/errors.js`: `DomainError` extending `Error` with machine-readable codes (`VALIDATION`, `NOT_FOUND`, `SOLD_OUT`, etc.).
+2. `src/domain/ids.js`: `newId()` and readable `newReference()` using `node:crypto` instead of `Math.random()`.
+3. `src/domain/waitlistQueue.js`: Linked-list FIFO `Queue` with private fields (`#head`, `#tail`, `#size`) and `O(1)` `enqueue`, `dequeue`, `peek`, and `size` without `Array.shift()`.
+4. `src/domain/inventory.js`: `createStore()`, `createEvent`, `addTier`, `bookTickets` (1–10 tickets per tier, atomic `SOLD_OUT` rejection with zero state change), `cancelBooking` (releases seats once, rejects double cancellation), `findBookingByReference` (`O(1)` via `Map`), and `joinWaitlist`.
+5. `scripts/demo.js` and `scripts/benchmark-lookup.js` wired to `"demo"` and `"benchmark"` scripts in `package.json`, alongside a clean React.js + Tailwind CSS directory structure (`src/components/ticketing/`).
+
+### What Came Back
+
+Complete ES module implementations for `src/domain/errors.js`, `src/domain/ids.js`, `src/domain/waitlistQueue.js`, and `src/domain/inventory.js`, terminal scripts `scripts/demo.js` and `scripts/benchmark-lookup.js`, `"type": "module"` and scripts in `package.json`, and a React + Tailwind shell (`src/components/ticketing/BuildOneDomainCard.jsx`, `src/App.jsx`, `src/main.jsx`, `src/index.css`) keeping `src/domain/` free of UI, HTTP, or database imports.
+
+### What Was Wrong (or "Nothing")
+
+- Ensured `newReference()` uses rejection sampling over `node:crypto` `randomBytes` to avoid modulo bias and excludes ambiguous characters (`0`, `O`, `1`, `I`, `L`) so booking codes are safe to read aloud.
+- Verified `bookTickets()` validates all inputs, tier ownership, `1..10` quantity bounds, and seat capacity before mutating `availableSeats` so failed bookings leave store state completely unchanged.
+- Verified `cancelBooking()` blocks duplicate cancellations with `ALREADY_CANCELLED` and previews (`peek()`) the next waitlisted attendee without mutating the FIFO queue prematurely.
+
+### What I Changed
+
+- Added `src/domain/errors.js`, `src/domain/ids.js`, `src/domain/waitlistQueue.js`, `src/domain/inventory.js`, `scripts/demo.js`, and `scripts/benchmark-lookup.js` on branch `build-1`.
+- Configured `"type": "module"`, `"demo"`, and `"benchmark"` in `package.json`.
+- Placed the starter React + Tailwind shell in `src/components/ticketing/BuildOneDomainCard.jsx` and verified `npm run demo` and `npm run benchmark` in the terminal.
+
+
 
 ## Build 2 — Search, Sorting & First Tests
 

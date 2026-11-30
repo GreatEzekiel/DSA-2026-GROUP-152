@@ -10,39 +10,32 @@ import {
   filterEvents,
 } from "../src/domain/searchSort.js";
 
-/* Test suite covering Build 2 search, filtering, and merge sort behavior */
 describe("Build 2: mergeSort, searchEvents, and filterEvents", () => {
-  it("sorts numbers ascending and preserves stability on ties without mutating input", () => {
-    /* Items deliberately share scores ("20" and "10") in a known arrival order */
+  it("preserves stability on ties and never mutates the input array", () => {
     const items = [
-      { id: "a", score: 20, order: 1 },
-      { id: "b", score: 10, order: 2 },
-      { id: "c", score: 20, order: 3 },
-      { id: "d", score: 10, order: 4 },
-      { id: "e", score: 5, order: 5 },
+      { id: "a", score: 20 },
+      { id: "b", score: 10 },
+      { id: "c", score: 20 },
+      { id: "d", score: 10 },
+      { id: "e", score: 5 },
     ];
-    /* Snapshot input before sorting so we can prove zero mutation */
     const snapshot = structuredClone(items);
 
     const sorted = mergeSort(items, (x, y) => x.score - y.score);
 
-    /* Original array must remain untouched */
     assert.deepEqual(items, snapshot);
-    /* `b` must appear before `d`, and `a` before `c`, proving tie stability */
     assert.deepEqual(
       sorted.map((x) => x.id),
       ["e", "b", "d", "a", "c"]
     );
   });
 
-  it("handles empty and single-element arrays cleanly", () => {
-    /* Empty list returns an empty array */
+  it("handles empty and single-item arrays", () => {
     assert.deepEqual(mergeSort([], comparators.byPriceCentsAsc), []);
-    /* Single-item list returns a distinct shallow copy with matching content */
     const single = [{ id: "only", priceCents: 5000 }];
-    const result = mergeSort(single, comparators.byPriceCentsAsc);
-    assert.deepEqual(result, single);
-    assert.notEqual(result, single);
+    const sortedSingle = mergeSort(single, comparators.byPriceCentsAsc);
+    assert.deepEqual(sortedSingle, single);
+    assert.notEqual(sortedSingle, single);
   });
 
   it("searches events case-insensitively across title, venue, and description", () => {
@@ -67,7 +60,6 @@ describe("Build 2: mergeSort, searchEvents, and filterEvents", () => {
       },
     ];
 
-    /* Trims whitespace and matches "operations" across title and description */
     const matches = searchEvents(events, "  OPERATIONS ");
     assert.deepEqual(
       matches.map((e) => e.id),
@@ -75,7 +67,7 @@ describe("Build 2: mergeSort, searchEvents, and filterEvents", () => {
     );
   });
 
-  it("filters by whole-cent price range and seat availability", () => {
+  it("filters by whole-cent price bounds and seat availability", () => {
     const events = [
       {
         id: "e1",
@@ -97,7 +89,6 @@ describe("Build 2: mergeSort, searchEvents, and filterEvents", () => {
       },
     ];
 
-    /* Only `e1` has seats available and sits inside [400000, 2000000] whole cents */
     const filtered = filterEvents(events, {
       availableOnly: true,
       minPriceCents: 400000,
@@ -110,22 +101,18 @@ describe("Build 2: mergeSort, searchEvents, and filterEvents", () => {
     );
   });
 
-  it("throws DomainError with VALIDATION on invalid filter or sort inputs", () => {
-    /* Inverted price range must fail with VALIDATION */
+  it("throws DomainError with VALIDATION for invalid filter or sort inputs", () => {
     assert.throws(
       () => filterEvents([], { minPriceCents: 900, maxPriceCents: 500 }),
       (err) => err instanceof DomainError && err.code === ErrorCodes.VALIDATION
     );
-
-    /* Non-array input to mergeSort must fail with VALIDATION */
     assert.throws(
-      () => mergeSort("not-an-array", (a, b) => a - b),
+      () => mergeSort("invalid", (a, b) => a - b),
       (err) => err instanceof DomainError && err.code === ErrorCodes.VALIDATION
     );
   });
 });
 
-/* Regression tests ensuring Build 1 domain rules stay intact during Build 2 */
 describe("Build 1 regression checks: Queue & Inventory rules", () => {
   it("enqueues and dequeues in strict FIFO order", () => {
     const q = new Queue();
@@ -150,7 +137,6 @@ describe("Build 1 regression checks: Queue & Inventory rules", () => {
       capacity: 2,
     });
 
-    /* Requesting 3 seats when only 2 exist must throw SOLD_OUT */
     assert.throws(
       () =>
         store.bookTickets({
@@ -162,7 +148,6 @@ describe("Build 1 regression checks: Queue & Inventory rules", () => {
       (err) => err instanceof DomainError && err.code === ErrorCodes.SOLD_OUT
     );
 
-    /* Failed booking must leave available seats at full capacity (2) */
     assert.equal(store.getTierAvailability(tier.id).availableSeats, 2);
   });
 });
