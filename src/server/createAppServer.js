@@ -3,12 +3,14 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInMemoryRepository } from "../infrastructure/inMemoryRepository.js";
+import { createFileRepository } from "../infrastructure/fileRepository.js";
 import { createTicketingService } from "../application/ticketingService.js";
 import { DomainError, ErrorCodes } from "../domain/errors.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_PUBLIC_DIR = path.resolve(__dirname, "../../public");
+const DEFAULT_DATA_FILE = path.resolve(__dirname, "../../data/store.json");
 
 const MIME_TYPES = Object.freeze({
   ".html": "text/html; charset=utf-8",
@@ -56,13 +58,9 @@ async function readJsonBody(req) {
   for await (const chunk of req) {
     chunks.push(chunk);
   }
-  if (chunks.length === 0) {
-    return {};
-  }
+  if (chunks.length === 0) return {};
   const raw = Buffer.concat(chunks).toString("utf8").trim();
-  if (raw.length === 0) {
-    return {};
-  }
+  if (raw.length === 0) return {};
   try {
     return JSON.parse(raw);
   } catch {
@@ -124,12 +122,25 @@ async function serveStaticFile(res, publicDir, reqPathname) {
   }
 }
 
-export function createAppServer({
-  repository = createInMemoryRepository(),
+export async function createAppServer({
+  dataFile = null,
+  repository = dataFile
+    ? createFileRepository({ filePath: dataFile })
+    : createInMemoryRepository(),
   service = createTicketingService({ repository }),
   publicDir = DEFAULT_PUBLIC_DIR,
 } = {}) {
   const startedAt = Date.now();
+  let persistenceInfo = { mode: repository.filePath ? "file" : "memory" };
+
+  if (typeof repository.load === "function") {
+    const loadResult = await repository.load();
+    persistenceInfo = {
+      mode: "file",
+      loadedFromDisk: loadResult.loaded,
+      filePath: loadResult.filePath,
+    };
+  }
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -140,10 +151,18 @@ export function createAppServer({
       if (method === "GET" && pathname === "/health") {
         sendJson(res, 200, {
           status: "ok",
-          build: 4,
+          build: 5,
           uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
-          serviceReady: Boolean(service),
+          persistence: persistenceInfo,
         });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/admin/flush") {
+        if (typeof repository.flush === "function") {
+          await repository.flush();
+        }
+        sendJson(res, 200, { flushed: true, persistence: persistenceInfo });
         return;
       }
 
@@ -288,8 +307,11 @@ const isDirectExecution =
 if (isDirectExecution) {
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST ?? "127.0.0.1";
-  const server = createAppServer();
+  const dataFile = process.env.DATA_FILE ?? DEFAULT_DATA_FILE;
+  const server = await createAppServer({ dataFile });
   server.listen(port, host, () => {
-    console.log(`Build 4 server listening on http://${host}:${port}`);
+    console.log(
+      `Build 5 server listening on http://${host}:${port} (dataFile=${dataFile})`
+    );
   });
-}
+} 

@@ -1,7 +1,5 @@
 <!-- Append Build 2 entries under their own heading so team merges stay clean -->
 
-
-
 ## Build 1 — Domain Core in the Terminal
 
 ### What I Asked
@@ -30,8 +28,6 @@ Complete ES module implementations for `src/domain/errors.js`, `src/domain/ids.j
 - Configured `"type": "module"`, `"demo"`, and `"benchmark"` in `package.json`.
 - Placed the starter React + Tailwind shell in `src/components/ticketing/BuildOneDomainCard.jsx` and verified `npm run demo` and `npm run benchmark` in the terminal.
 
-
-
 ## Build 2 — Search, Sorting & First Tests
 
 <!-- 1. What you asked -->
@@ -58,32 +54,59 @@ Ensured merge sort uses `<= 0` when taking from the left sub-array on equal comp
 
 Added commented `src/domain/searchSort.js`, `docs/user-stories.md`, and `test/domain.test.js`, ran `node --test`, and prepared the changes on branch `build-2`[cite: 2].
 
-
-
 ## Build 3 — Architecture, State Machine & Server Skeleton
 
 ### What I Asked
+
 Write complete Build 3 with a layered architecture, booking lifecycle state machine and diagram, HTTP server exposing `/health` and static files, `node:test` tests, React.js + Tailwind CSS UI status component, and a `docs/ai-log.md` entry while keeping `src/domain/` free of HTTP/UI imports.
 
 ### What Came Back
+
 Added `src/application/bookingStateMachine.js`, `src/server/createAppServer.js`, `public/index.html`, `docs/architecture.md`, `src/components/ticketing/ServerStatusPanel.jsx`, `test/stateServer.test.js`, and `"start"` script in `package.json`.
 
 ### What Was Wrong (or "Nothing")
+
 Enforced strict state transition guards (`INVALID_TRANSITION`) on terminal and disallowed transitions, and added directory-boundary checks in static file serving so paths cannot escape `publicDir`.
 
 ### What I Changed
+
 Added the Build 3 state machine, HTTP server, static landing page, architecture docs, React status card, `node:test` suite, and `docs/ai-log.md` entry on branch `build-3`.
 
 ## Build 4 — In-Memory REST API, Repository & Dependency Injection
 
 ### What I Asked
+
 Implement Build 4 with an in-memory repository pattern, dependency injection, REST API endpoints in `createAppServer.js`, `node:test` integration tests, a `docs/ai-log.md` entry, and a React.js + Tailwind CSS UI component while keeping `src/domain/` free of HTTP, I/O, database, or React dependencies.
 
 ### What Came Back
+
 Added `src/infrastructure/inMemoryRepository.js`, `src/application/ticketingService.js`, expanded `src/server/createAppServer.js` with `/api/events`, `/api/bookings`, and `/api/events/:id/waitlist` routes, added `src/components/ticketing/RestApiPanel.jsx`, and wrote `test/restApi.test.js`.
 
 ### What Was Wrong (or "Nothing")
+
 Mapped `DomainError` codes (`VALIDATION` -> 400, `NOT_FOUND` -> 404, `SOLD_OUT` / `CONFLICT` / `ALREADY_CANCELLED` / `INVALID_TRANSITION` -> 409) consistently and validated JSON request bodies and non-negative integer query parameters.
 
 ### What I Changed
+
 Created the repository, application service, REST routes, React REST console panel, `node:test` integration suite, and this `docs/ai-log.md` entry on branch `build-4`.
+
+
+
+
+## Build 5 — Durable File Persistence & Restart Recovery
+
+### What I Asked
+
+Implement Build 5 with file-backed persistence (`createFileRepository`), atomic writes, dependency injection into `createAppServer`, `node:test` restart tests, a `docs/ai-log.md` entry, and a React.js + Tailwind CSS UI panel while keeping `src/domain/` free of I/O, HTTP, SQL, or React dependencies.
+
+### What Came Back
+
+Added `src/infrastructure/fileRepository.js`, updated `src/server/createAppServer.js` with `dataFile` / `repository` injection and `/api/admin/flush`, added `src/components/ticketing/PersistencePanel.jsx`, and wrote `test/persistence.test.js`.
+
+### What Was Wrong (or "Nothing")
+
+Serialized disk writes through a write queue using temp-file write + rename so concurrent operations do not produce partial JSON snapshots, and kept all domain rules inside `src/domain/`.
+
+### What I Changed
+
+Added `src/infrastructure/fileRepository.js`, updated `src/server/createAppServer.js`, added `src/components/ticketing/PersistencePanel.jsx`, added `test/persistence.test.js`, and logged Build 5 in `docs/ai-log.md` on branch `build-5`.
