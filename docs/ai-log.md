@@ -73,3 +73,17 @@ Enforced strict state transition guards (`INVALID_TRANSITION`) on terminal and d
 
 ### What I Changed
 Added the Build 3 state machine, HTTP server, static landing page, architecture docs, React status card, `node:test` suite, and `docs/ai-log.md` entry on branch `build-3`.
+
+## Build 4 — In-Memory REST API, Repository & Dependency Injection
+
+### What I Asked
+Implement Build 4 with an in-memory repository pattern, dependency injection, REST API endpoints in `createAppServer.js`, `node:test` integration tests, a `docs/ai-log.md` entry, and a React.js + Tailwind CSS UI component while keeping `src/domain/` free of HTTP, I/O, database, or React dependencies.
+
+### What Came Back
+Added `src/infrastructure/inMemoryRepository.js`, `src/application/ticketingService.js`, expanded `src/server/createAppServer.js` with `/api/events`, `/api/bookings`, and `/api/events/:id/waitlist` routes, added `src/components/ticketing/RestApiPanel.jsx`, and wrote `test/restApi.test.js`.
+
+### What Was Wrong (or "Nothing")
+Mapped `DomainError` codes (`VALIDATION` -> 400, `NOT_FOUND` -> 404, `SOLD_OUT` / `CONFLICT` / `ALREADY_CANCELLED` / `INVALID_TRANSITION` -> 409) consistently and validated JSON request bodies and non-negative integer query parameters.
+
+### What I Changed
+Created the repository, application service, REST routes, React REST console panel, `node:test` integration suite, and this `docs/ai-log.md` entry on branch `build-4`.
