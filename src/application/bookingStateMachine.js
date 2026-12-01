@@ -8,7 +8,7 @@ export const BookingStatus = Object.freeze({
   EXPIRED: "EXPIRED",
 });
 
-export const ALLOWED_BOOKINGs_TRANSITIONS = Object.freeze({
+export const ALLOWED_BOOKING_TRANSITIONS = Object.freeze({
   [BookingStatus.HELD]: Object.freeze([
     BookingStatus.PAID,
     BookingStatus.CANCELLED,
@@ -37,7 +37,11 @@ export function canTransitionBooking(fromStatus, toStatus) {
   return allowed.includes(toStatus);
 }
 
-export function transitionBooking(booking, nextStatus, { at = new Date().toISOString(), reason = null } = {}) {
+export function transitionBooking(
+  booking,
+  nextStatus,
+  { at = new Date().toISOString(), reason = null } = {}
+) {
   if (!booking || typeof booking !== "object") {
     throw new DomainError(
       ErrorCodes.VALIDATION,
@@ -62,7 +66,7 @@ export function transitionBooking(booking, nextStatus, { at = new Date().toISOSt
 
   if (!canTransitionBooking(currentStatus, nextStatus)) {
     throw new DomainError(
-      "INVALID_TRANSITION",
+      ErrorCodes.INVALID_TRANSITION,
       `Cannot transition booking from ${currentStatus} to ${nextStatus}.`,
       { from: currentStatus, to: nextStatus }
     );

@@ -4,6 +4,7 @@ export const ErrorCodes = Object.freeze({
   SOLD_OUT: "SOLD_OUT",
   CONFLICT: "CONFLICT",
   ALREADY_CANCELLED: "ALREADY_CANCELLED",
+  INVALID_TRANSITION: "INVALID_TRANSITION",
 });
 
 export class DomainError extends Error {
