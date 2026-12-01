@@ -57,3 +57,19 @@ Ensured merge sort uses `<= 0` when taking from the left sub-array on equal comp
 ### What I Changed
 
 Added commented `src/domain/searchSort.js`, `docs/user-stories.md`, and `test/domain.test.js`, ran `node --test`, and prepared the changes on branch `build-2`[cite: 2].
+
+
+
+## Build 3 — Architecture, State Machine & Server Skeleton
+
+### What I Asked
+Write complete Build 3 with a layered architecture, booking lifecycle state machine and diagram, HTTP server exposing `/health` and static files, `node:test` tests, React.js + Tailwind CSS UI status component, and a `docs/ai-log.md` entry while keeping `src/domain/` free of HTTP/UI imports.
+
+### What Came Back
+Added `src/application/bookingStateMachine.js`, `src/server/createAppServer.js`, `public/index.html`, `docs/architecture.md`, `src/components/ticketing/ServerStatusPanel.jsx`, `test/stateServer.test.js`, and `"start"` script in `package.json`.
+
+### What Was Wrong (or "Nothing")
+Enforced strict state transition guards (`INVALID_TRANSITION`) on terminal and disallowed transitions, and added directory-boundary checks in static file serving so paths cannot escape `publicDir`.
+
+### What I Changed
+Added the Build 3 state machine, HTTP server, static landing page, architecture docs, React status card, `node:test` suite, and `docs/ai-log.md` entry on branch `build-3`.
