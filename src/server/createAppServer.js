@@ -71,7 +71,10 @@ function extractActorFromRequest(req) {
       : [];
 
   return {
-    role: typeof roleHeader === "string" && roleHeader.trim() ? roleHeader.trim() : Roles.ATTENDEE,
+    role:
+      typeof roleHeader === "string" && roleHeader.trim()
+        ? roleHeader.trim()
+        : Roles.ATTENDEE,
     actorId:
       typeof actorIdHeader === "string" && actorIdHeader.trim()
         ? actorIdHeader.trim()
@@ -183,7 +186,7 @@ export async function createAppServer({
       if (method === "GET" && pathname === "/health") {
         sendJson(res, 200, {
           status: "ok",
-          build: 6,
+          build: 7,
           uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
           persistence: persistenceInfo,
         });
@@ -232,6 +235,16 @@ export async function createAppServer({
           return;
         }
 
+        const eventSummaryMatch = pathname.match(
+          /^\/api\/events\/([^/]+)\/summary$/
+        );
+        if (method === "GET" && eventSummaryMatch) {
+          const eventId = decodeURIComponent(eventSummaryMatch[1]);
+          const summary = service.getEventSummary(eventId, { actor });
+          sendJson(res, 200, { summary });
+          return;
+        }
+
         const eventMatch = pathname.match(/^\/api\/events\/([^/]+)$/);
         if (method === "GET" && eventMatch) {
           const event = service.getEventById(
@@ -259,6 +272,21 @@ export async function createAppServer({
             sendJson(res, 201, { tier });
             return;
           }
+        }
+
+        const waitlistPromoteMatch = pathname.match(
+          /^\/api\/events\/([^/]+)\/waitlist\/promote$/
+        );
+        if (method === "POST" && waitlistPromoteMatch) {
+          const eventId = decodeURIComponent(waitlistPromoteMatch[1]);
+          const body = await readJsonBody(req);
+          const result = await service.promoteNextWaitlist(eventId, {
+            tierId: body?.tierId ?? null,
+            actor,
+            idempotencyKey,
+          });
+          sendJson(res, 201, result);
+          return;
         }
 
         const waitlistJoinMatch = pathname.match(
@@ -306,6 +334,20 @@ export async function createAppServer({
             idempotencyKey,
           });
           sendJson(res, 200, { booking });
+          return;
+        }
+
+        const bookingRefundMatch = pathname.match(
+          /^\/api\/bookings\/([^/]+)\/refund$/
+        );
+        if (method === "POST" && bookingRefundMatch) {
+          const idOrRef = decodeURIComponent(bookingRefundMatch[1]);
+          const body = await readJsonBody(req);
+          const result = await service.refundBooking(idOrRef, body, {
+            actor,
+            idempotencyKey,
+          });
+          sendJson(res, 200, result);
           return;
         }
 
@@ -375,7 +417,7 @@ if (isDirectExecution) {
   const server = await createAppServer({ dataFile });
   server.listen(port, host, () => {
     console.log(
-      `Build 6 server listening on http://${host}:${port} (dataFile=${dataFile})`
+      `Build 7 server listening on http://${host}:${port} (dataFile=${dataFile})`
     );
   });
 }
