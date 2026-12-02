@@ -127,3 +127,17 @@ Scoped `STAFF` ticket scanning strictly to `assignedEventIds` and added payload 
 ### What I Changed
 
 Added RBAC and idempotency modules, wired them into the service and HTTP server, added `AccessControlPanel.jsx` and `test/accessIdempotency.test.js`, and logged Build 6 in `docs/ai-log.md` on branch `build-6`.
+
+## Build 7 — Waitlist Promotion, Refunds & Event Summary
+
+### What I Asked
+Implement Build 7 with FIFO waitlist promotion, refund lifecycle transitions (`REFUNDED`), organizer event summary metrics in whole cents, REST routes, `node:test` tests, a React.js + Tailwind CSS panel, a `docs/ai-log.md` entry, and GitHub push steps while keeping `src/domain/` free of HTTP, I/O, database, or React code.
+
+### What Came Back
+Extended `src/application/ticketingService.js` (`promoteNextWaitlist`, `refundBooking`, `getEventSummary`), added routes in `src/server/createAppServer.js`, added `src/components/ticketing/WaitlistSummaryPanel.jsx`, and wrote `test/waitlistRefundAnalytics.test.js`.
+
+### What Was Wrong (or "Nothing")
+Ensured event summary calculations keep all currency totals in whole integer cents (`grossCents`, `refundedCents`, `netCents`) and respect role authorization (`ORGANIZER` ownership check on `/api/events/:eventId/summary`).
+
+### What I Changed
+Added waitlist promotion, refund handling, event summary endpoints, React panel, `node:test` suite, and this Build 7 `docs/ai-log.md` entry on branch `build-7`.

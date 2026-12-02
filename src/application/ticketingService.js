@@ -14,13 +14,41 @@ import {
 } from "./accessControl.js";
 import { DomainError, ErrorCodes } from "../domain/errors.js";
 
+/* Application service for Build 7: orchestrates FIFO waitlist promotion,
+ * booking refunds via the state machine, and whole-cent event summaries. */
 export function createTicketingService({
   repository = createInMemoryRepository(),
   idempotencyStore = createIdempotencyStore(),
 } = {}) {
   const scannedTickets = new Set();
+  const bookingRecords = new Map();
 
-  async function createEvent(payload, { actor = { role: Roles.ORGANIZER, actorId: "org_default" }, idempotencyKey = null } = {}) {
+  function trackBooking(booking) {
+    if (booking?.id) {
+      bookingRecords.set(booking.id, { ...booking });
+    }
+    if (booking?.reference) {
+      bookingRecords.set(booking.reference.toUpperCase(), { ...booking });
+    }
+  }
+
+  function resolveBooking(idOrRef) {
+    const clean = String(idOrRef ?? "").trim();
+    const tracked = bookingRecords.get(clean) ?? bookingRecords.get(clean.toUpperCase());
+    const repoBooking = repository.findBookingByIdOrRef(clean);
+    if (!repoBooking && !tracked) {
+      throw new DomainError(ErrorCodes.NOT_FOUND, `Booking not found: ${clean}`);
+    }
+    return {
+      ...(repoBooking ?? {}),
+      ...(tracked ?? {}),
+    };
+  }
+
+  async function createEvent(
+    payload,
+    { actor = { role: Roles.ORGANIZER, actorId: "org_default" }, idempotencyKey = null } = {}
+  ) {
     authorizeAction(actor, Actions.EVENT_CREATE);
     const { value } = await idempotencyStore.execute({
       scope: "POST:/api/events",
@@ -37,7 +65,10 @@ export function createTicketingService({
     return value;
   }
 
-  function getEvents(filters = {}, { actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}) {
+  function getEvents(
+    filters = {},
+    { actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}
+  ) {
     authorizeAction(actor, Actions.EVENT_READ);
     const {
       query = "",
@@ -60,7 +91,10 @@ export function createTicketingService({
     return mergeSort(searched, comparator);
   }
 
-  function getEventById(eventId, { actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}) {
+  function getEventById(
+    eventId,
+    { actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}
+  ) {
     authorizeAction(actor, Actions.EVENT_READ);
     const ev = repository.findEventById(eventId);
     if (!ev) {
@@ -69,7 +103,10 @@ export function createTicketingService({
     return ev;
   }
 
-  async function addTier(payload, { actor = { role: Roles.ORGANIZER, actorId: "org_default" }, idempotencyKey = null } = {}) {
+  async function addTier(
+    payload,
+    { actor = { role: Roles.ORGANIZER, actorId: "org_default" }, idempotencyKey = null } = {}
+  ) {
     authorizeAction(actor, Actions.TIER_CREATE);
     const { value } = await idempotencyStore.execute({
       scope: `POST:/api/events/${payload.eventId}/tiers`,
@@ -80,12 +117,21 @@ export function createTicketingService({
     return value;
   }
 
-  function getTiersForEvent(eventId, { actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}) {
+  function getTiersForEvent(
+    eventId,
+    { actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}
+  ) {
     authorizeAction(actor, Actions.EVENT_READ);
     return repository.listTiersByEvent(eventId);
   }
 
-  async function createBooking(payload, { actor = { role: Roles.ATTENDEE, actorId: payload?.attendeeName ?? "attendee" }, idempotencyKey = null } = {}) {
+  async function createBooking(
+    payload,
+    {
+      actor = { role: Roles.ATTENDEE, actorId: payload?.attendeeName ?? "attendee" },
+      idempotencyKey = null,
+    } = {}
+  ) {
     authorizeAction(actor, Actions.BOOKING_CREATE);
     const { value } = await idempotencyStore.execute({
       scope: "POST:/api/bookings",
@@ -93,23 +139,22 @@ export function createTicketingService({
       payload,
       fn: () => {
         const booked = repository.bookTickets(payload);
-        return {
+        const enriched = {
           ...booked,
           ownerId: actor.actorId,
         };
+        trackBooking(enriched);
+        return enriched;
       },
     });
     return value;
   }
 
-  function getBooking(idOrRef, { actor = { role: Roles.ATTENDEE, actorId: "anonymous" } } = {}) {
-    const found = repository.findBookingByIdOrRef(idOrRef);
-    if (!found) {
-      throw new DomainError(
-        ErrorCodes.NOT_FOUND,
-        `Booking not found: ${idOrRef}`
-      );
-    }
+  function getBooking(
+    idOrRef,
+    { actor = { role: Roles.ATTENDEE, actorId: "anonymous" } } = {}
+  ) {
+    const found = resolveBooking(idOrRef);
     authorizeAction(actor, Actions.BOOKING_READ, { booking: found });
     return found;
   }
@@ -125,20 +170,16 @@ export function createTicketingService({
       key: idempotencyKey,
       payload,
       fn: () => {
-        const existing = repository.findBookingByIdOrRef(idOrRef);
-        if (!existing) {
-          throw new DomainError(
-            ErrorCodes.NOT_FOUND,
-            `Booking not found: ${idOrRef}`
-          );
-        }
+        const existing = resolveBooking(idOrRef);
         const normalized =
           existing.status === "CONFIRMED"
             ? { ...existing, status: BookingStatus.HELD }
             : existing;
-        return transitionBooking(normalized, BookingStatus.PAID, {
+        const paid = transitionBooking(normalized, BookingStatus.PAID, {
           at: payload?.at ?? new Date().toISOString(),
         });
+        trackBooking(paid);
+        return paid;
       },
     });
     return value;
@@ -153,14 +194,53 @@ export function createTicketingService({
       scope: `POST:/api/bookings/${idOrRef}/cancel`,
       key: idempotencyKey,
       payload: { idOrRef },
-      fn: () => repository.cancelBooking(idOrRef),
+      fn: () => {
+        const res = repository.cancelBooking(idOrRef);
+        trackBooking(res.booking);
+        return res;
+      },
+    });
+    return value;
+  }
+
+  async function refundBooking(
+    idOrRef,
+    payload = {},
+    { actor = { role: Roles.ORGANIZER, actorId: "org_default" }, idempotencyKey = null } = {}
+  ) {
+    authorizeAction(actor, Actions.BOOKING_CANCEL);
+    const { value } = await idempotencyStore.execute({
+      scope: `POST:/api/bookings/${idOrRef}/refund`,
+      key: idempotencyKey,
+      payload,
+      fn: () => {
+        const existing = resolveBooking(idOrRef);
+        const eligibleState =
+          existing.status === "CONFIRMED" ? BookingStatus.PAID : existing.status;
+        const refunded = transitionBooking(
+          { ...existing, status: eligibleState },
+          BookingStatus.REFUNDED,
+          {
+            at: payload?.at ?? new Date().toISOString(),
+            reason: payload?.reason ?? "Refund issued",
+          }
+        );
+        trackBooking(refunded);
+        return {
+          booking: refunded,
+          refundCents: Number(refunded.totalCents ?? 0),
+        };
+      },
     });
     return value;
   }
 
   async function joinWaitlist(
     payload,
-    { actor = { role: Roles.ATTENDEE, actorId: payload?.attendeeName ?? "attendee" }, idempotencyKey = null } = {}
+    {
+      actor = { role: Roles.ATTENDEE, actorId: payload?.attendeeName ?? "attendee" },
+      idempotencyKey = null,
+    } = {}
   ) {
     authorizeAction(actor, Actions.WAITLIST_JOIN);
     const { value } = await idempotencyStore.execute({
@@ -172,28 +252,123 @@ export function createTicketingService({
     return value;
   }
 
-  function getNextWaitlist(eventId, { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}) {
+  function getNextWaitlist(
+    eventId,
+    { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}
+  ) {
     authorizeAction(actor, Actions.EVENT_READ);
     return repository.peekNextWaitlist(eventId);
   }
 
-  function scanTicketAtDoor(idOrRef, { actor }) {
-    const booking = repository.findBookingByIdOrRef(idOrRef);
-    if (!booking) {
-      throw new DomainError(
-        ErrorCodes.NOT_FOUND,
-        `Booking not found: ${idOrRef}`
-      );
+  async function promoteNextWaitlist(
+    eventId,
+    { tierId = null, actor = { role: Roles.ORGANIZER, actorId: "org_default" }, idempotencyKey = null } = {}
+  ) {
+    authorizeAction(actor, Actions.BOOKING_CREATE);
+    const { value } = await idempotencyStore.execute({
+      scope: `POST:/api/events/${eventId}/waitlist/promote`,
+      key: idempotencyKey,
+      payload: { eventId, tierId },
+      fn: () => {
+        const nextEntry = repository.peekNextWaitlist(eventId);
+        if (!nextEntry) {
+          throw new DomainError(
+            ErrorCodes.NOT_FOUND,
+            `No waitlisted attendees for event ${eventId}.`
+          );
+        }
+
+        const tiers = repository.listTiersByEvent(eventId);
+        const targetTierId = tierId ?? nextEntry.tierId ?? tiers[0]?.id ?? null;
+        if (!targetTierId) {
+          throw new DomainError(
+            ErrorCodes.VALIDATION,
+            `No ticket tier available to promote waitlist entry for event ${eventId}.`
+          );
+        }
+
+        const booking = repository.bookTickets({
+          eventId,
+          tierId: targetTierId,
+          attendeeName: nextEntry.attendeeName,
+          quantity: nextEntry.quantity,
+        });
+        const enrichedBooking = {
+          ...booking,
+          ownerId: nextEntry.attendeeName,
+          promotedFromWaitlist: true,
+        };
+        trackBooking(enrichedBooking);
+
+        return {
+          promotedEntry: nextEntry,
+          booking: enrichedBooking,
+          nextInWaitlist: repository.peekNextWaitlist(eventId),
+        };
+      },
+    });
+    return value;
+  }
+
+  function getEventSummary(
+    eventId,
+    { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}
+  ) {
+    const ev = getEventById(eventId, { actor });
+    authorizeAction(actor, Actions.BOOKING_LIST_EVENT, { event: ev });
+
+    const tiers = repository.listTiersByEvent(eventId);
+    const totalCapacity = tiers.reduce((sum, t) => sum + Number(t.capacity ?? 0), 0);
+    const availableSeats = tiers.reduce(
+      (sum, t) => sum + Number(t.availableSeats ?? 0),
+      0
+    );
+    const heldOrBookedSeats = Math.max(0, totalCapacity - availableSeats);
+
+    const uniqueBookings = new Map();
+    for (const item of bookingRecords.values()) {
+      if (item.eventId === eventId && item.id) {
+        uniqueBookings.set(item.id, item);
+      }
     }
+
+    let grossCents = 0;
+    let refundedCents = 0;
+    for (const b of uniqueBookings.values()) {
+      const amount = Number(b.totalCents ?? 0);
+      if (b.status === BookingStatus.REFUNDED) {
+        refundedCents += amount;
+      } else if (b.status !== "CANCELLED") {
+        grossCents += amount;
+      }
+    }
+
+    return {
+      eventId: ev.id,
+      title: ev.title,
+      tierCount: tiers.length,
+      totalCapacity,
+      availableSeats,
+      heldOrBookedSeats,
+      bookingCount: uniqueBookings.size,
+      grossCents,
+      refundedCents,
+      netCents: grossCents - refundedCents,
+      nextInWaitlist: repository.peekNextWaitlist(eventId),
+    };
+  }
+
+  function scanTicketAtDoor(idOrRef, { actor }) {
+    const booking = resolveBooking(idOrRef);
     authorizeAction(actor, Actions.TICKET_SCAN, {
       eventId: booking.eventId,
       booking,
     });
 
-    if (booking.status === "CANCELLED") {
+    if (booking.status === "CANCELLED" || booking.status === BookingStatus.REFUNDED) {
       throw new DomainError(
         ErrorCodes.CONFLICT,
-        `Booking ${booking.reference} is cancelled and cannot be scanned.`
+        `Booking ${booking.reference} (${booking.status}) cannot be scanned.`
       );
     }
 
@@ -225,8 +400,11 @@ export function createTicketingService({
     getBooking,
     markBookingPaid,
     cancelBooking,
+    refundBooking,
     joinWaitlist,
     getNextWaitlist,
+    promoteNextWaitlist,
+    getEventSummary,
     scanTicketAtDoor,
   };
 }
