@@ -90,9 +90,6 @@ Mapped `DomainError` codes (`VALIDATION` -> 400, `NOT_FOUND` -> 404, `SOLD_OUT` 
 
 Created the repository, application service, REST routes, React REST console panel, `node:test` integration suite, and this `docs/ai-log.md` entry on branch `build-4`.
 
-
-
-
 ## Build 5 — Durable File Persistence & Restart Recovery
 
 ### What I Asked
@@ -110,3 +107,23 @@ Serialized disk writes through a write queue using temp-file write + rename so c
 ### What I Changed
 
 Added `src/infrastructure/fileRepository.js`, updated `src/server/createAppServer.js`, added `src/components/ticketing/PersistencePanel.jsx`, added `test/persistence.test.js`, and logged Build 5 in `docs/ai-log.md` on branch `build-5`.
+
+
+
+## Build 6 — Role-Based Access Control & Idempotency
+
+### What I Asked
+
+Implement Build 6 with role-based access control (`ORGANIZER`, `ATTENDEE`, `STAFF` with event assignment scoping), idempotency keys for retries/conflicts, server and service enforcement, `node:test` tests, a React.js + Tailwind CSS UI panel, and a `docs/ai-log.md` entry while keeping `src/domain/` free of HTTP, I/O, database, or React code.
+
+### What Came Back
+
+Added `src/application/accessControl.js`, updated `src/domain/errors.js`, `src/application/ticketingService.js`, and `src/server/createAppServer.js`, added `src/components/ticketing/AccessControlPanel.jsx`, and wrote `test/accessIdempotency.test.js`.
+
+### What Was Wrong (or "Nothing")
+
+Scoped `STAFF` ticket scanning strictly to `assignedEventIds` and added payload fingerprinting in `createIdempotencyStore` so identical retries replay safely while conflicting payloads with the same `Idempotency-Key` return `409`.
+
+### What I Changed
+
+Added RBAC and idempotency modules, wired them into the service and HTTP server, added `AccessControlPanel.jsx` and `test/accessIdempotency.test.js`, and logged Build 6 in `docs/ai-log.md` on branch `build-6`.

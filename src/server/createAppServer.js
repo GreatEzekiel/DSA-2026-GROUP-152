@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createInMemoryRepository } from "../infrastructure/inMemoryRepository.js";
 import { createFileRepository } from "../infrastructure/fileRepository.js";
 import { createTicketingService } from "../application/ticketingService.js";
+import { Roles } from "../application/accessControl.js";
 import { DomainError, ErrorCodes } from "../domain/errors.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -32,12 +33,15 @@ function mapDomainErrorToHttp(err) {
   switch (err.code) {
     case ErrorCodes.VALIDATION:
       return { status: 400, body: { error: err.code, message: err.message } };
+    case ErrorCodes.FORBIDDEN:
+      return { status: 403, body: { error: err.code, message: err.message } };
     case ErrorCodes.NOT_FOUND:
       return { status: 404, body: { error: err.code, message: err.message } };
     case ErrorCodes.SOLD_OUT:
     case ErrorCodes.CONFLICT:
     case ErrorCodes.ALREADY_CANCELLED:
     case ErrorCodes.INVALID_TRANSITION:
+    case ErrorCodes.IDEMPOTENCY_CONFLICT:
       return { status: 409, body: { error: err.code, message: err.message } };
     default:
       return { status: 400, body: { error: err.code, message: err.message } };
@@ -51,6 +55,29 @@ function sendJson(res, statusCode, payload) {
     "Content-Length": Buffer.byteLength(raw),
   });
   res.end(raw);
+}
+
+function extractActorFromRequest(req) {
+  const roleHeader = req.headers["x-role"];
+  const actorIdHeader = req.headers["x-actor-id"];
+  const assignedHeader = req.headers["x-assigned-events"];
+
+  const assignedEventIds =
+    typeof assignedHeader === "string" && assignedHeader.trim().length > 0
+      ? assignedHeader
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+
+  return {
+    role: typeof roleHeader === "string" && roleHeader.trim() ? roleHeader.trim() : Roles.ATTENDEE,
+    actorId:
+      typeof actorIdHeader === "string" && actorIdHeader.trim()
+        ? actorIdHeader.trim()
+        : "guest",
+    assignedEventIds,
+  };
 }
 
 async function readJsonBody(req) {
@@ -147,11 +174,16 @@ export async function createAppServer({
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       const method = (req.method ?? "GET").toUpperCase();
       const pathname = url.pathname;
+      const actor = extractActorFromRequest(req);
+      const idempotencyKey =
+        typeof req.headers["idempotency-key"] === "string"
+          ? req.headers["idempotency-key"]
+          : null;
 
       if (method === "GET" && pathname === "/health") {
         sendJson(res, 200, {
           status: "ok",
-          build: 5,
+          build: 6,
           uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
           persistence: persistenceInfo,
         });
@@ -175,21 +207,27 @@ export async function createAppServer({
           const maxPriceCents = parseOptionalIntQuery(url, "maxPriceCents");
           const sortBy = url.searchParams.get("sortBy") ?? "byTitleAsc";
 
-          const events = service.getEvents({
-            query,
-            venue,
-            availableOnly,
-            minPriceCents,
-            maxPriceCents,
-            sortBy,
-          });
+          const events = service.getEvents(
+            {
+              query,
+              venue,
+              availableOnly,
+              minPriceCents,
+              maxPriceCents,
+              sortBy,
+            },
+            { actor }
+          );
           sendJson(res, 200, { events });
           return;
         }
 
         if (method === "POST" && pathname === "/api/events") {
           const body = await readJsonBody(req);
-          const event = service.createEvent(body);
+          const event = await service.createEvent(body, {
+            actor,
+            idempotencyKey,
+          });
           sendJson(res, 201, { event });
           return;
         }
@@ -197,7 +235,8 @@ export async function createAppServer({
         const eventMatch = pathname.match(/^\/api\/events\/([^/]+)$/);
         if (method === "GET" && eventMatch) {
           const event = service.getEventById(
-            decodeURIComponent(eventMatch[1])
+            decodeURIComponent(eventMatch[1]),
+            { actor }
           );
           sendJson(res, 200, { event });
           return;
@@ -207,13 +246,16 @@ export async function createAppServer({
         if (tiersMatch) {
           const eventId = decodeURIComponent(tiersMatch[1]);
           if (method === "GET") {
-            const tiers = service.getTiersForEvent(eventId);
+            const tiers = service.getTiersForEvent(eventId, { actor });
             sendJson(res, 200, { tiers });
             return;
           }
           if (method === "POST") {
             const body = await readJsonBody(req);
-            const tier = service.addTier({ ...body, eventId });
+            const tier = await service.addTier(
+              { ...body, eventId },
+              { actor, idempotencyKey }
+            );
             sendJson(res, 201, { tier });
             return;
           }
@@ -225,7 +267,10 @@ export async function createAppServer({
         if (method === "POST" && waitlistJoinMatch) {
           const eventId = decodeURIComponent(waitlistJoinMatch[1]);
           const body = await readJsonBody(req);
-          const result = service.joinWaitlist({ ...body, eventId });
+          const result = await service.joinWaitlist(
+            { ...body, eventId },
+            { actor, idempotencyKey }
+          );
           sendJson(res, 201, result);
           return;
         }
@@ -235,14 +280,17 @@ export async function createAppServer({
         );
         if (method === "GET" && waitlistNextMatch) {
           const eventId = decodeURIComponent(waitlistNextMatch[1]);
-          const next = service.getNextWaitlist(eventId);
+          const next = service.getNextWaitlist(eventId, { actor });
           sendJson(res, 200, { next });
           return;
         }
 
         if (method === "POST" && pathname === "/api/bookings") {
           const body = await readJsonBody(req);
-          const booking = service.createBooking(body);
+          const booking = await service.createBooking(body, {
+            actor,
+            idempotencyKey,
+          });
           sendJson(res, 201, { booking });
           return;
         }
@@ -253,7 +301,10 @@ export async function createAppServer({
         if (method === "POST" && bookingPayMatch) {
           const idOrRef = decodeURIComponent(bookingPayMatch[1]);
           const body = await readJsonBody(req);
-          const booking = service.markBookingPaid(idOrRef, body);
+          const booking = await service.markBookingPaid(idOrRef, body, {
+            actor,
+            idempotencyKey,
+          });
           sendJson(res, 200, { booking });
           return;
         }
@@ -263,15 +314,28 @@ export async function createAppServer({
         );
         if (method === "POST" && bookingCancelMatch) {
           const idOrRef = decodeURIComponent(bookingCancelMatch[1]);
-          const result = service.cancelBooking(idOrRef);
+          const result = await service.cancelBooking(idOrRef, {
+            actor,
+            idempotencyKey,
+          });
           sendJson(res, 200, result);
+          return;
+        }
+
+        const bookingScanMatch = pathname.match(
+          /^\/api\/bookings\/([^/]+)\/scan$/
+        );
+        if (method === "POST" && bookingScanMatch) {
+          const idOrRef = decodeURIComponent(bookingScanMatch[1]);
+          const scanned = service.scanTicketAtDoor(idOrRef, { actor });
+          sendJson(res, 200, scanned);
           return;
         }
 
         const bookingGetMatch = pathname.match(/^\/api\/bookings\/([^/]+)$/);
         if (method === "GET" && bookingGetMatch) {
           const idOrRef = decodeURIComponent(bookingGetMatch[1]);
-          const booking = service.getBooking(idOrRef);
+          const booking = service.getBooking(idOrRef, { actor });
           sendJson(res, 200, { booking });
           return;
         }
@@ -311,7 +375,7 @@ if (isDirectExecution) {
   const server = await createAppServer({ dataFile });
   server.listen(port, host, () => {
     console.log(
-      `Build 5 server listening on http://${host}:${port} (dataFile=${dataFile})`
+      `Build 6 server listening on http://${host}:${port} (dataFile=${dataFile})`
     );
   });
-} 
+}
