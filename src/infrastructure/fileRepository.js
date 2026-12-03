@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 import { createStore } from "../domain/inventory.js";
 import { DomainError, ErrorCodes } from "../domain/errors.js";
 
@@ -62,7 +63,11 @@ export function createFileRepository({ filePath, store = createStore() } = {}) {
         venue: ev.venue,
         startsAt: ev.startsAt ?? null,
       });
-      eventIndex.set(created.id, { ...created, tierIds: [] });
+      eventIndex.set(created.id, {
+        ...created,
+        organizerId: ev.organizerId ?? null,
+        tierIds: [],
+      });
     }
 
     /* Map old snapshot IDs to newly hydrated store IDs */
@@ -94,32 +99,25 @@ export function createFileRepository({ filePath, store = createStore() } = {}) {
     for (const b of bookings) {
       const mappedEventId = idMap.get(b.eventId) ?? b.eventId;
       const mappedTierId = idMap.get(b.tierId) ?? b.tierId;
-      const createdBooking = store.bookTickets({
+      const restoredBooking = store.restoreBooking({
+        ...b,
         eventId: mappedEventId,
         tierId: mappedTierId,
-        attendeeName: b.attendeeName,
-        quantity: b.quantity,
+        seatAllocationActive: true,
       });
-      if (b.status === "CANCELLED") {
-        const cancelled = store.cancelBooking(createdBooking.id);
-        bookingIndex.set(cancelled.booking.id, { ...cancelled.booking });
-        const cachedTier = tierIndex.get(mappedTierId);
-        if (cachedTier) {
-          tierIndex.set(mappedTierId, {
-            ...cachedTier,
-            availableSeats: cancelled.availableSeats,
-          });
-        }
-      } else {
-        bookingIndex.set(createdBooking.id, { ...createdBooking });
-        const avail = store.getTierAvailability(mappedTierId);
-        const cachedTier = tierIndex.get(mappedTierId);
-        if (cachedTier) {
-          tierIndex.set(mappedTierId, {
-            ...cachedTier,
-            availableSeats: avail.availableSeats,
-          });
-        }
+      if (b.status === "CANCELLED" || b.status === "EXPIRED") {
+        store.releaseBookingSeats(restoredBooking.id);
+        restoredBooking.seatAllocationActive = false;
+      }
+      const savedBooking = store.updateBooking(restoredBooking);
+      bookingIndex.set(savedBooking.id, { ...savedBooking });
+      const avail = store.getTierAvailability(mappedTierId);
+      const cachedTier = tierIndex.get(mappedTierId);
+      if (cachedTier) {
+        tierIndex.set(mappedTierId, {
+          ...cachedTier,
+          availableSeats: avail.availableSeats,
+        });
       }
     }
 
@@ -157,10 +155,15 @@ export function createFileRepository({ filePath, store = createStore() } = {}) {
 
   function createEvent(input) {
     const created = store.createEvent(input);
-    eventIndex.set(created.id, { ...created, tierIds: [...created.tierIds] });
+    const indexed = {
+      ...created,
+      organizerId: input?.organizerId ?? null,
+      tierIds: [...created.tierIds],
+    };
+    eventIndex.set(created.id, indexed);
     waitlistIndex.set(created.id, []);
     void queueFlush();
-    return { ...created, tierIds: [...created.tierIds] };
+    return { ...indexed, tierIds: [...created.tierIds] };
   }
 
   function findEventById(eventId) {
@@ -199,6 +202,13 @@ export function createFileRepository({ filePath, store = createStore() } = {}) {
     }
     void queueFlush();
     return { ...created };
+  }
+
+  function updateTier(tierId, updates) {
+    const updated = store.updateTier(tierId, updates);
+    tierIndex.set(updated.id, { ...updated });
+    void queueFlush();
+    return { ...updated };
   }
 
   function findTierById(tierId) {
@@ -274,6 +284,33 @@ export function createFileRepository({ filePath, store = createStore() } = {}) {
     return result;
   }
 
+  function updateBooking(booking, { releaseSeats = false } = {}) {
+    const releasedSeats = releaseSeats
+      ? store.releaseBookingSeats(booking.id)
+      : 0;
+    const updated = store.updateBooking({
+      ...booking,
+      seatAllocationActive: releaseSeats
+        ? false
+        : booking.seatAllocationActive,
+    });
+    bookingIndex.set(updated.id, { ...updated });
+    const cachedTier = tierIndex.get(updated.tierId);
+    if (cachedTier) {
+      const availability = store.getTierAvailability(updated.tierId);
+      tierIndex.set(updated.tierId, {
+        ...cachedTier,
+        availableSeats: availability.availableSeats,
+      });
+    }
+    void queueFlush();
+    return { booking: { ...updated }, releasedSeats };
+  }
+
+  function listBookings() {
+    return Array.from(bookingIndex.values(), (booking) => ({ ...booking }));
+  }
+
   function joinWaitlist(input) {
     const res = store.joinWaitlist(input);
     const list = waitlistIndex.get(res.entry.eventId) ?? [];
@@ -299,11 +336,14 @@ export function createFileRepository({ filePath, store = createStore() } = {}) {
     findEventById,
     listEvents,
     addTier,
+    updateTier,
     findTierById,
     listTiersByEvent,
     bookTickets,
     findBookingByIdOrRef,
     cancelBooking,
+    updateBooking,
+    listBookings,
     joinWaitlist,
     peekNextWaitlist,
   };

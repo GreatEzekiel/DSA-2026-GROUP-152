@@ -10,6 +10,11 @@ describe("Build 5: File-backed persistence across restarts", () => {
   let storeFile;
   let server1;
   let server2;
+  const organizerHeaders = {
+    "Content-Type": "application/json",
+    "x-role": "ORGANIZER",
+    "x-actor-id": "org_persist",
+  };
 
   after(async () => {
     if (server1) {
@@ -33,7 +38,7 @@ describe("Build 5: File-backed persistence across restarts", () => {
 
     const evRes = await fetch(`${url1}/api/events`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: organizerHeaders,
       body: JSON.stringify({ title: "Persisted Summit", venue: "Lagos" }),
     });
     assert.equal(evRes.status, 201);
@@ -41,7 +46,7 @@ describe("Build 5: File-backed persistence across restarts", () => {
 
     const tierRes = await fetch(`${url1}/api/events/${event.id}/tiers`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: organizerHeaders,
       body: JSON.stringify({ name: "Standard", priceCents: 200000, capacity: 4 }),
     });
     assert.equal(tierRes.status, 201);

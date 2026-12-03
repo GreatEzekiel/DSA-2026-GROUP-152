@@ -12,8 +12,12 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
 
   function createEvent(input) {
     const created = store.createEvent(input);
-    eventIndex.set(created.id, { ...created });
-    return { ...created, tierIds: [...created.tierIds] };
+    const indexed = {
+      ...created,
+      organizerId: input?.organizerId ?? null,
+    };
+    eventIndex.set(created.id, indexed);
+    return { ...indexed, tierIds: [...created.tierIds] };
   }
 
   function findEventById(eventId) {
@@ -51,6 +55,12 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
       parent.tierIds.push(created.id);
     }
     return { ...created };
+  }
+
+  function updateTier(tierId, updates) {
+    const updated = store.updateTier(tierId, updates);
+    tierIndex.set(updated.id, { ...updated });
+    return { ...updated };
   }
 
   function findTierById(tierId) {
@@ -124,6 +134,32 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
     return result;
   }
 
+  function updateBooking(booking, { releaseSeats = false } = {}) {
+    const releasedSeats = releaseSeats
+      ? store.releaseBookingSeats(booking.id)
+      : 0;
+    const updated = store.updateBooking({
+      ...booking,
+      seatAllocationActive: releaseSeats
+        ? false
+        : booking.seatAllocationActive,
+    });
+    bookingIndex.set(updated.id, { ...updated });
+    const cachedTier = tierIndex.get(updated.tierId);
+    if (cachedTier) {
+      const availability = store.getTierAvailability(updated.tierId);
+      tierIndex.set(updated.tierId, {
+        ...cachedTier,
+        availableSeats: availability.availableSeats,
+      });
+    }
+    return { booking: { ...updated }, releasedSeats };
+  }
+
+  function listBookings() {
+    return store.listBookings();
+  }
+
   function joinWaitlist(input) {
     return store.joinWaitlist(input);
   }
@@ -137,11 +173,14 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
     findEventById,
     listEvents,
     addTier,
+    updateTier,
     findTierById,
     listTiersByEvent,
     bookTickets,
     findBookingByIdOrRef,
     cancelBooking,
+    updateBooking,
+    listBookings,
     joinWaitlist,
     peekNextWaitlist,
   };

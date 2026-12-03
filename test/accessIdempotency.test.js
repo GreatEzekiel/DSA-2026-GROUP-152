@@ -101,6 +101,9 @@ describe("Build 6: Role-Based Access Control & Idempotency", () => {
   });
 
   it("replays identical idempotent booking requests and rejects conflicting payloads with 409", async () => {
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
     server = await createAppServer();
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;

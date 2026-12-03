@@ -5,6 +5,11 @@ import { createAppServer } from "../src/server/createAppServer.js";
 describe("Build 4: In-Memory REST API with DI & Repository", () => {
   let server;
   let baseUrl;
+  const organizerHeaders = {
+    "Content-Type": "application/json",
+    "x-role": "ORGANIZER",
+    "x-actor-id": "org_rest",
+  };
 
   after(async () => {
     if (server) {
@@ -13,13 +18,13 @@ describe("Build 4: In-Memory REST API with DI & Repository", () => {
   });
 
   it("supports creating events & tiers, booking tickets, and looking up by reference", async () => {
-    server = createAppServer();
+    server = await createAppServer();
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
 
     const createEvRes = await fetch(`${baseUrl}/api/events`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: organizerHeaders,
       body: JSON.stringify({
         title: "Lagos Optimization Forum",
         venue: "Victoria Island, Lagos",
@@ -30,7 +35,7 @@ describe("Build 4: In-Memory REST API with DI & Repository", () => {
 
     const createTierRes = await fetch(`${baseUrl}/api/events/${event.id}/tiers`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: organizerHeaders,
       body: JSON.stringify({
         name: "Regular",
         priceCents: 250000,
@@ -63,20 +68,23 @@ describe("Build 4: In-Memory REST API with DI & Repository", () => {
   });
 
   it("returns 409 on SOLD_OUT and 404 on unknown booking reference", async () => {
-    server = createAppServer();
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    server = await createAppServer();
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
 
     const evRes = await fetch(`${baseUrl}/api/events`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: organizerHeaders,
       body: JSON.stringify({ title: "Sold Out Test", venue: "Ikeja" }),
     });
     const { event } = await evRes.json();
 
     const tierRes = await fetch(`${baseUrl}/api/events/${event.id}/tiers`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: organizerHeaders,
       body: JSON.stringify({ name: "VIP", priceCents: 100000, capacity: 1 }),
     });
     const { tier } = await tierRes.json();

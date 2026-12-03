@@ -110,6 +110,56 @@ export function createStore() {
     return { ...tier };
   }
 
+  function updateTier(tierId, updates = {}) {
+    const tier = getTierOrThrow(tierId);
+    if (
+      !updates ||
+      typeof updates !== "object" ||
+      Array.isArray(updates)
+    ) {
+      throw new DomainError(
+        ErrorCodes.VALIDATION,
+        "Tier updates must be a JSON object."
+      );
+    }
+    const keys = Object.keys(updates);
+    const allowedKeys = new Set(["name", "priceCents", "capacity"]);
+    if (keys.length === 0 || keys.some((key) => !allowedKeys.has(key))) {
+      throw new DomainError(
+        ErrorCodes.VALIDATION,
+        "Tier updates must include name, priceCents, or capacity only."
+      );
+    }
+
+    const nextName =
+      Object.hasOwn(updates, "name")
+        ? assertNonEmptyString(updates.name, "name")
+        : tier.name;
+    const nextPrice =
+      Object.hasOwn(updates, "priceCents")
+        ? assertWholeCents(updates.priceCents, "priceCents")
+        : tier.priceCents;
+    const nextCapacity =
+      Object.hasOwn(updates, "capacity")
+        ? assertPositiveInt(updates.capacity, "capacity")
+        : tier.capacity;
+    const allocatedSeats = tier.capacity - tier.availableSeats;
+
+    if (nextCapacity < allocatedSeats) {
+      throw new DomainError(
+        ErrorCodes.CONFLICT,
+        `Capacity cannot be reduced below ${allocatedSeats} allocated seat(s).`,
+        { allocatedSeats, requestedCapacity: nextCapacity }
+      );
+    }
+
+    tier.name = nextName;
+    tier.priceCents = nextPrice;
+    tier.availableSeats += nextCapacity - tier.capacity;
+    tier.capacity = nextCapacity;
+    return { ...tier };
+  }
+
   function bookTickets({ eventId, tierId, attendeeName, quantity }) {
     const event = getEventOrThrow(eventId);
     const tier = getTierOrThrow(tierId);
@@ -155,6 +205,7 @@ export function createStore() {
       unitPriceCents: tier.priceCents,
       totalCents: tier.priceCents * qty,
       status: "CONFIRMED",
+      seatAllocationActive: true,
       createdAt: new Date().toISOString(),
       cancelledAt: null,
     };
@@ -162,6 +213,39 @@ export function createStore() {
     bookingsById.set(booking.id, booking);
     bookingsByReference.set(booking.reference, booking);
     return { ...booking };
+  }
+
+  function restoreBooking(booking) {
+    if (!booking || typeof booking !== "object") {
+      throw new DomainError(ErrorCodes.VALIDATION, "booking must be an object.");
+    }
+    const restoredId = assertNonEmptyString(booking.id, "booking.id");
+    const restoredReference = assertNonEmptyString(
+      booking.reference,
+      "booking.reference"
+    ).toUpperCase();
+    if (bookingsById.has(restoredId) || bookingsByReference.has(restoredReference)) {
+      throw new DomainError(ErrorCodes.CONFLICT, "Booking identifiers must be unique.");
+    }
+
+    const created = bookTickets({
+      eventId: booking.eventId,
+      tierId: booking.tierId,
+      attendeeName: booking.attendeeName,
+      quantity: booking.quantity,
+    });
+    bookingsById.delete(created.id);
+    bookingsByReference.delete(created.reference);
+    const restored = {
+      ...created,
+      ...booking,
+      id: restoredId,
+      reference: restoredReference,
+      seatAllocationActive: true,
+    };
+    bookingsById.set(restored.id, restored);
+    bookingsByReference.set(restored.reference, restored);
+    return { ...restored };
   }
 
   function cancelBooking(bookingIdOrReference) {
@@ -179,6 +263,36 @@ export function createStore() {
       );
     }
 
+    if (booking.status === "EXPIRED" || !booking.seatAllocationActive) {
+      throw new DomainError(
+        ErrorCodes.CONFLICT,
+        `Booking ${booking.reference} no longer has allocated seats.`
+      );
+    }
+
+    const releasedSeats = releaseBookingSeats(key);
+    booking.status = "CANCELLED";
+    booking.cancelledAt = new Date().toISOString();
+    const tier = getTierOrThrow(booking.tierId);
+    const waitlist = waitlistsByEventId.get(booking.eventId);
+    const nextWaitlisted = waitlist ? waitlist.peek() : undefined;
+
+    return {
+      booking: { ...booking },
+      releasedSeats,
+      availableSeats: tier.availableSeats,
+      nextInWaitlist: nextWaitlisted ? { ...nextWaitlisted } : null,
+    };
+  }
+
+  function releaseBookingSeats(bookingIdOrReference) {
+    const key = assertNonEmptyString(bookingIdOrReference, "bookingIdOrReference");
+    const booking = bookingsById.get(key) ?? bookingsByReference.get(key.toUpperCase());
+    if (!booking) {
+      throw new DomainError(ErrorCodes.NOT_FOUND, `Booking not found: ${key}`);
+    }
+    if (!booking.seatAllocationActive) return 0;
+
     const tier = getTierOrThrow(booking.tierId);
     const nextAvailable = tier.availableSeats + booking.quantity;
     if (nextAvailable > tier.capacity) {
@@ -189,18 +303,29 @@ export function createStore() {
     }
 
     tier.availableSeats = nextAvailable;
-    booking.status = "CANCELLED";
-    booking.cancelledAt = new Date().toISOString();
+    booking.seatAllocationActive = false;
+    return booking.quantity;
+  }
 
-    const waitlist = waitlistsByEventId.get(booking.eventId);
-    const nextWaitlisted = waitlist ? waitlist.peek() : undefined;
+  function updateBooking(updatedBooking) {
+    if (!updatedBooking || typeof updatedBooking !== "object") {
+      throw new DomainError(ErrorCodes.VALIDATION, "booking must be an object.");
+    }
+    const current = bookingsById.get(updatedBooking.id);
+    if (!current) {
+      throw new DomainError(
+        ErrorCodes.NOT_FOUND,
+        `Booking not found: ${String(updatedBooking.id ?? "")}`
+      );
+    }
+    const saved = { ...current, ...updatedBooking };
+    bookingsById.set(saved.id, saved);
+    bookingsByReference.set(saved.reference, saved);
+    return { ...saved };
+  }
 
-    return {
-      booking: { ...booking },
-      releasedSeats: booking.quantity,
-      availableSeats: tier.availableSeats,
-      nextInWaitlist: nextWaitlisted ? { ...nextWaitlisted } : null,
-    };
+  function listBookings() {
+    return Array.from(bookingsById.values(), (booking) => ({ ...booking }));
   }
 
   function findBookingByReference(reference) {
@@ -278,8 +403,13 @@ export function createStore() {
   return {
     createEvent,
     addTier,
+    updateTier,
     bookTickets,
+    restoreBooking,
     cancelBooking,
+    releaseBookingSeats,
+    updateBooking,
+    listBookings,
     findBookingByReference,
     joinWaitlist,
     getTierAvailability,

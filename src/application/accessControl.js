@@ -10,6 +10,9 @@ export const Actions = Object.freeze({
   EVENT_CREATE: "EVENT_CREATE",
   EVENT_READ: "EVENT_READ",
   TIER_CREATE: "TIER_CREATE",
+  TIER_UPDATE: "TIER_UPDATE",
+  HOLD_EXPIRE: "HOLD_EXPIRE",
+  AUDIT_READ: "AUDIT_READ",
   BOOKING_CREATE: "BOOKING_CREATE",
   BOOKING_READ: "BOOKING_READ",
   BOOKING_PAY: "BOOKING_PAY",
@@ -95,6 +98,9 @@ export function authorizeAction(actorInput, action, context = {}) {
   if (
     action === Actions.EVENT_CREATE ||
     action === Actions.TIER_CREATE ||
+    action === Actions.TIER_UPDATE ||
+    action === Actions.HOLD_EXPIRE ||
+    action === Actions.AUDIT_READ ||
     action === Actions.BOOKING_LIST_EVENT ||
     action === Actions.TICKET_SCAN
   ) {
@@ -130,7 +136,10 @@ export function createIdempotencyStore() {
 
   async function execute({ scope, key, payload, fn }) {
     if (key === undefined || key === null || String(key).trim().length === 0) {
-      return await fn();
+      return {
+        value: await fn(),
+        replayed: false,
+      };
     }
 
     const cleanKey = String(key).trim();

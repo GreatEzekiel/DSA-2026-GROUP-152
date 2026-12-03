@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import OperationsAuditPanel from "./components/ticketing/OperationsAuditPanel.jsx";
 import "./App.css";
 
 const events = [
@@ -279,6 +280,8 @@ export default function App() {
             <p>Show up curious. Leave with a story you’ll tell more than once.</p>
           </div>
         </section>
+
+        <OperationsAuditPanel />
       </main>
 
       <footer className="site-footer">
