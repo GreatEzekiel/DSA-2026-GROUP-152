@@ -22,6 +22,16 @@ export function createTicketingService({
 } = {}) {
   const scannedTickets = new Set();
   const bookingRecords = new Map();
+  const auditEvents = [];
+
+  function recordAudit(type, actor, details = {}) {
+    auditEvents.push({
+      type,
+      at: new Date().toISOString(),
+      actorId: actor?.actorId ?? "anonymous",
+      details: { ...details },
+    });
+  }
 
   function trackBooking(booking) {
     if (booking?.id) {
@@ -55,13 +65,17 @@ export function createTicketingService({
       key: idempotencyKey,
       payload,
       fn: () => {
-        const created = repository.createEvent(payload);
+        const created = repository.createEvent({
+          ...payload,
+          organizerId: actor.actorId,
+        });
         return {
           ...created,
           organizerId: actor.actorId,
         };
       },
     });
+    recordAudit("EVENT_CREATED", actor, { eventId: value.id });
     return value;
   }
 
@@ -114,7 +128,25 @@ export function createTicketingService({
       payload,
       fn: () => repository.addTier(payload),
     });
+    recordAudit("TIER_CREATED", actor, {
+      tierId: value.id,
+      eventId: value.eventId,
+    });
     return value;
+  }
+
+  async function updateTier(
+    tierId,
+    updates,
+    { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}
+  ) {
+    authorizeAction(actor, Actions.TIER_UPDATE);
+    const updated = repository.updateTier(tierId, updates);
+    recordAudit("TIER_UPDATED", actor, {
+      tierId: updated.id,
+      changedFields: Object.keys(updates),
+    });
+    return updated;
   }
 
   function getTiersForEvent(
@@ -141,9 +173,17 @@ export function createTicketingService({
         const booked = repository.bookTickets(payload);
         const enriched = {
           ...booked,
+          status: BookingStatus.HELD,
+          seatAllocationActive: true,
           ownerId: actor.actorId,
         };
+        repository.updateBooking(enriched);
         trackBooking(enriched);
+        recordAudit("BOOKING_HELD", actor, {
+          bookingId: enriched.id,
+          eventId: enriched.eventId,
+          quantity: enriched.quantity,
+        });
         return enriched;
       },
     });
@@ -178,7 +218,9 @@ export function createTicketingService({
         const paid = transitionBooking(normalized, BookingStatus.PAID, {
           at: payload?.at ?? new Date().toISOString(),
         });
+        repository.updateBooking(paid);
         trackBooking(paid);
+        recordAudit("BOOKING_PAID", actor, { bookingId: paid.id });
         return paid;
       },
     });
@@ -197,6 +239,10 @@ export function createTicketingService({
       fn: () => {
         const res = repository.cancelBooking(idOrRef);
         trackBooking(res.booking);
+        recordAudit("BOOKING_CANCELLED", actor, {
+          bookingId: res.booking.id,
+          releasedSeats: res.releasedSeats,
+        });
         return res;
       },
     });
@@ -225,7 +271,12 @@ export function createTicketingService({
             reason: payload?.reason ?? "Refund issued",
           }
         );
+        repository.updateBooking(refunded);
         trackBooking(refunded);
+        recordAudit("BOOKING_REFUNDED", actor, {
+          bookingId: refunded.id,
+          refundCents: refunded.totalCents,
+        });
         return {
           booking: refunded,
           refundCents: Number(refunded.totalCents ?? 0),
@@ -248,6 +299,10 @@ export function createTicketingService({
       key: idempotencyKey,
       payload,
       fn: () => repository.joinWaitlist(payload),
+    });
+    recordAudit("WAITLIST_JOINED", actor, {
+      eventId: payload.eventId,
+      entryId: value.entry.id,
     });
     return value;
   }
@@ -295,10 +350,18 @@ export function createTicketingService({
         });
         const enrichedBooking = {
           ...booking,
+          status: BookingStatus.HELD,
+          seatAllocationActive: true,
           ownerId: nextEntry.attendeeName,
           promotedFromWaitlist: true,
         };
+        repository.updateBooking(enrichedBooking);
         trackBooking(enrichedBooking);
+        recordAudit("WAITLIST_PROMOTED", actor, {
+          eventId,
+          bookingId: enrichedBooking.id,
+          entryId: nextEntry.id,
+        });
 
         return {
           promotedEntry: nextEntry,
@@ -358,6 +421,61 @@ export function createTicketingService({
     };
   }
 
+  function expireStaleHolds({
+    olderThanMs = 900000,
+    now = Date.now(),
+    actor = { role: Roles.ORGANIZER, actorId: "org_default" },
+  } = {}) {
+    authorizeAction(actor, Actions.HOLD_EXPIRE);
+    if (!Number.isSafeInteger(olderThanMs) || olderThanMs < 0) {
+      throw new DomainError(
+        ErrorCodes.VALIDATION,
+        "olderThanMs must be a non-negative integer."
+      );
+    }
+    const nowMs = now instanceof Date ? now.getTime() : now;
+    if (!Number.isFinite(nowMs)) {
+      throw new DomainError(ErrorCodes.VALIDATION, "now must be a valid timestamp.");
+    }
+
+    const cutoff = nowMs - olderThanMs;
+    const expiredBookings = [];
+    let releasedSeats = 0;
+    for (const booking of repository.listBookings()) {
+      if (
+        booking.status !== BookingStatus.HELD ||
+        !Number.isFinite(Date.parse(booking.createdAt)) ||
+        Date.parse(booking.createdAt) >= cutoff
+      ) {
+        continue;
+      }
+
+      const expired = transitionBooking(booking, BookingStatus.EXPIRED, {
+        at: new Date(nowMs).toISOString(),
+      });
+      const result = repository.updateBooking(expired, { releaseSeats: true });
+      releasedSeats += result.releasedSeats;
+      trackBooking(result.booking);
+      expiredBookings.push(result.booking);
+    }
+
+    recordAudit("STALE_HOLDS_EXPIRED", actor, {
+      olderThanMs,
+      expiredCount: expiredBookings.length,
+      releasedSeats,
+    });
+    return {
+      expiredCount: expiredBookings.length,
+      releasedSeats,
+      bookings: expiredBookings,
+    };
+  }
+
+  function getAuditLog({ actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}) {
+    authorizeAction(actor, Actions.AUDIT_READ);
+    return auditEvents.map((event) => structuredClone(event)).reverse();
+  }
+
   function scanTicketAtDoor(idOrRef, { actor }) {
     const booking = resolveBooking(idOrRef);
     authorizeAction(actor, Actions.TICKET_SCAN, {
@@ -395,6 +513,7 @@ export function createTicketingService({
     getEvents,
     getEventById,
     addTier,
+    updateTier,
     getTiersForEvent,
     createBooking,
     getBooking,
@@ -405,6 +524,8 @@ export function createTicketingService({
     getNextWaitlist,
     promoteNextWaitlist,
     getEventSummary,
+    expireStaleHolds,
+    getAuditLog,
     scanTicketAtDoor,
   };
 }

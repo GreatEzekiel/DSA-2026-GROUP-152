@@ -141,3 +141,17 @@ Ensured event summary calculations keep all currency totals in whole integer cen
 
 ### What I Changed
 Added waitlist promotion, refund handling, event summary endpoints, React panel, `node:test` suite, and this Build 7 `docs/ai-log.md` entry on branch `build-7`.
+
+## Build 8 — Hold Expiration, Tier Updates & Operations Audit
+
+### What I Asked
+Implement stale hold expiration through the booking state machine, safe whole-cent tier pricing and capacity updates, structured request logs and an operational audit endpoint, an operations UI panel, integration tests, and a Build 8 log entry while preserving `src/domain/` layer purity.
+
+### What Came Back
+Added `expireStaleHolds`, tier updates with allocated-seat protection, booking seat-release persistence, request IDs and JSON request logs, `GET /api/admin/audit`, `OperationsAuditPanel.jsx`, and `test/operationsAudit.test.js`.
+
+### What Was Wrong (or "Nothing")
+New bookings had been stored as `CONFIRMED` even though the state machine requires `HELD`; aligning the application lifecycle with `HELD` allows expiry to transition through `bookingStateMachine.js`. Expired bookings persist their released-seat state so a repository reload does not allocate those seats again.
+
+### What I Changed
+Updated the application service, access control, inventory store, and in-memory/file repositories; added `PATCH /api/tiers/:tierId`, `POST /api/admin/holds/expire`, request logging and `x-request-id`; added the React operations panel and Build 8 integration tests on branch `build-8`.

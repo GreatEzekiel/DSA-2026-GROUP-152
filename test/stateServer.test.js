@@ -75,7 +75,7 @@ describe("Build 3: HTTP Server (/health & static files)", () => {
       "utf8"
     );
 
-    server = createAppServer({ publicDir: tempDir });
+    server = await createAppServer({ publicDir: tempDir });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address();
     baseUrl = `http://127.0.0.1:${addr.port}`;
@@ -84,7 +84,7 @@ describe("Build 3: HTTP Server (/health & static files)", () => {
     assert.equal(healthRes.status, 200);
     const healthJson = await healthRes.json();
     assert.equal(healthJson.status, "ok");
-    assert.equal(healthJson.build, 3);
+    assert.equal(healthJson.build, 8);
 
     const staticRes = await fetch(`${baseUrl}/`);
     assert.equal(staticRes.status, 200);

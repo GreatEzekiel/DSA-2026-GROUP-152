@@ -1,6 +1,9 @@
 import http from "node:http";
+import { Buffer } from "node:buffer";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { createInMemoryRepository } from "../infrastructure/inMemoryRepository.js";
 import { createFileRepository } from "../infrastructure/fileRepository.js";
@@ -159,6 +162,7 @@ export async function createAppServer({
     : createInMemoryRepository(),
   service = createTicketingService({ repository }),
   publicDir = DEFAULT_PUBLIC_DIR,
+  logger = (entry) => console.log(JSON.stringify(entry)),
 } = {}) {
   const startedAt = Date.now();
   let persistenceInfo = { mode: repository.filePath ? "file" : "memory" };
@@ -173,10 +177,32 @@ export async function createAppServer({
   }
 
   const server = http.createServer(async (req, res) => {
+    const incomingRequestId = req.headers["x-request-id"];
+    const reqId =
+      typeof incomingRequestId === "string" &&
+      /^[A-Za-z0-9._:-]{1,128}$/.test(incomingRequestId)
+        ? incomingRequestId
+        : randomUUID();
+    const requestStartedAt = Date.now();
+    let requestPath = (req.url ?? "/").split("?")[0];
+    res.setHeader("x-request-id", reqId);
+    res.on("finish", () => {
+      const status = res.statusCode;
+      logger({
+        reqId,
+        method: (req.method ?? "GET").toUpperCase(),
+        path: requestPath,
+        status,
+        durationMs: Math.max(0, Date.now() - requestStartedAt),
+        level: status >= 500 ? "error" : status >= 400 ? "warn" : "info",
+      });
+    });
+
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       const method = (req.method ?? "GET").toUpperCase();
       const pathname = url.pathname;
+      requestPath = pathname;
       const actor = extractActorFromRequest(req);
       const idempotencyKey =
         typeof req.headers["idempotency-key"] === "string"
@@ -186,10 +212,25 @@ export async function createAppServer({
       if (method === "GET" && pathname === "/health") {
         sendJson(res, 200, {
           status: "ok",
-          build: 7,
+          build: 8,
           uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
           persistence: persistenceInfo,
         });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/admin/holds/expire") {
+        const body = await readJsonBody(req);
+        const result = service.expireStaleHolds(
+          { olderThanMs: body?.olderThanMs, actor }
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/admin/audit") {
+        const events = service.getAuditLog({ actor });
+        sendJson(res, 200, { events });
         return;
       }
 
@@ -198,6 +239,15 @@ export async function createAppServer({
           await repository.flush();
         }
         sendJson(res, 200, { flushed: true, persistence: persistenceInfo });
+        return;
+      }
+
+      const tierUpdateMatch = pathname.match(/^\/api\/tiers\/([^/]+)$/);
+      if (method === "PATCH" && tierUpdateMatch) {
+        const tierId = decodeURIComponent(tierUpdateMatch[1]);
+        const body = await readJsonBody(req);
+        const tier = await service.updateTier(tierId, body, { actor });
+        sendJson(res, 200, { tier });
         return;
       }
 
@@ -417,7 +467,7 @@ if (isDirectExecution) {
   const server = await createAppServer({ dataFile });
   server.listen(port, host, () => {
     console.log(
-      `Build 7 server listening on http://${host}:${port} (dataFile=${dataFile})`
+    `Build 8 server listening on http://${host}:${port} (dataFile=${dataFile})`
     );
   });
 }
