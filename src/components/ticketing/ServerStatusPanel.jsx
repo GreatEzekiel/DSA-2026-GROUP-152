@@ -1,6 +1,10 @@
 import { useState } from "react";
+import { requestApi } from "./api.js";
 
-export default function ServerStatusPanel({ baseUrl = "http://127.0.0.1:3000" }) {
+export default function ServerStatusPanel({
+  baseUrl = "",
+  context,
+}) {
   const [health, setHealth] = useState(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -9,12 +13,7 @@ export default function ServerStatusPanel({ baseUrl = "http://127.0.0.1:3000" })
     setLoading(true);
     setError("");
     try {
-      const res = await fetch(`${baseUrl}/health`);
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const data = await res.json();
-      setHealth(data);
+      setHealth(await requestApi(baseUrl, "/health", { context }));
     } catch (err) {
       setError(err?.message ?? "Unable to reach /health");
     } finally {

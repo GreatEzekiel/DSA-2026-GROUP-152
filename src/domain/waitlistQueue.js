@@ -41,6 +41,14 @@ export class Queue {
     return this.#head ? this.#head.value : undefined;
   }
 
+  toArray() {
+    const items = [];
+    for (let node = this.#head; node; node = node.next) {
+      items.push(node.value);
+    }
+    return items;
+  }
+
   get size() {
     return this.#size;
   }

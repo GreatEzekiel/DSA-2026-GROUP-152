@@ -1,17 +1,23 @@
 import http from "node:http";
+import { Buffer } from "node:buffer";
 import fs from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { createInMemoryRepository } from "../infrastructure/inMemoryRepository.js";
 import { createFileRepository } from "../infrastructure/fileRepository.js";
+import { createFileAuthRepository } from "../infrastructure/fileAuthRepository.js";
 import { createTicketingService } from "../application/ticketingService.js";
+import { createAuthService } from "../application/authService.js";
 import { Roles } from "../application/accessControl.js";
 import { DomainError, ErrorCodes } from "../domain/errors.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DEFAULT_PUBLIC_DIR = path.resolve(__dirname, "../../public");
+const DEFAULT_PUBLIC_DIR = path.resolve(__dirname, "../../dist");
 const DEFAULT_DATA_FILE = path.resolve(__dirname, "../../data/store.json");
+const DEFAULT_AUTH_FILE = path.resolve(__dirname, "../../data/auth.json");
+const SESSION_COOKIE_NAME = "eventpulse_session";
 
 const MIME_TYPES = Object.freeze({
   ".html": "text/html; charset=utf-8",
@@ -35,6 +41,8 @@ function mapDomainErrorToHttp(err) {
       return { status: 400, body: { error: err.code, message: err.message } };
     case ErrorCodes.FORBIDDEN:
       return { status: 403, body: { error: err.code, message: err.message } };
+    case ErrorCodes.UNAUTHENTICATED:
+      return { status: 401, body: { error: err.code, message: err.message } };
     case ErrorCodes.NOT_FOUND:
       return { status: 404, body: { error: err.code, message: err.message } };
     case ErrorCodes.SOLD_OUT:
@@ -43,6 +51,8 @@ function mapDomainErrorToHttp(err) {
     case ErrorCodes.INVALID_TRANSITION:
     case ErrorCodes.IDEMPOTENCY_CONFLICT:
       return { status: 409, body: { error: err.code, message: err.message } };
+    case ErrorCodes.RATE_LIMIT:
+      return { status: 429, body: { error: err.code, message: err.message } };
     default:
       return { status: 400, body: { error: err.code, message: err.message } };
   }
@@ -57,7 +67,21 @@ function sendJson(res, statusCode, payload) {
   res.end(raw);
 }
 
-function extractActorFromRequest(req) {
+function extractActorFromRequest(req, sessionUser, allowRoleHeaders) {
+  if (sessionUser) {
+    return {
+      role: sessionUser.role,
+      actorId: sessionUser.id,
+      assignedEventIds: sessionUser.assignedEventIds ?? [],
+    };
+  }
+  if (!allowRoleHeaders) {
+    return {
+      role: Roles.ATTENDEE,
+      actorId: "anonymous",
+      assignedEventIds: [],
+    };
+  }
   const roleHeader = req.headers["x-role"];
   const actorIdHeader = req.headers["x-actor-id"];
   const assignedHeader = req.headers["x-assigned-events"];
@@ -78,6 +102,55 @@ function extractActorFromRequest(req) {
         : "guest",
     assignedEventIds,
   };
+}
+
+function getCookie(req, name) {
+  const cookies = req.headers.cookie;
+  if (typeof cookies !== "string") return null;
+  for (const part of cookies.split(";")) {
+    const [key, ...valueParts] = part.trim().split("=");
+    if (key === name) return valueParts.join("=") || null;
+  }
+  return null;
+}
+
+function setSessionCookie(res, session, cookieSecure) {
+  const attributes = [
+    `${SESSION_COOKIE_NAME}=${session.token}`,
+    "HttpOnly",
+    "SameSite=Strict",
+    "Path=/",
+    `Max-Age=${session.maxAgeSeconds}`,
+  ];
+  if (cookieSecure) attributes.push("Secure");
+  res.setHeader("Set-Cookie", attributes.join("; "));
+}
+
+function clearSessionCookie(res, cookieSecure) {
+  const attributes = [
+    `${SESSION_COOKIE_NAME}=`,
+    "HttpOnly",
+    "SameSite=Strict",
+    "Path=/",
+    "Max-Age=0",
+  ];
+  if (cookieSecure) attributes.push("Secure");
+  res.setHeader("Set-Cookie", attributes.join("; "));
+}
+
+function isPublicApiRoute(method, pathname) {
+  if (
+    (method === "POST" &&
+      ["/api/auth/register", "/api/auth/login"].includes(pathname)) ||
+    (method === "GET" && pathname === "/api/auth/session") ||
+    (method === "GET" && pathname === "/api/events")
+  ) {
+    return true;
+  }
+  return (
+    method === "GET" &&
+    /^\/api\/events\/[^/]+(?:\/tiers)?$/.test(pathname)
+  );
 }
 
 async function readJsonBody(req) {
@@ -139,6 +212,16 @@ async function serveStaticFile(res, publicDir, reqPathname) {
     res.end(data);
   } catch (err) {
     if (err?.code === "ENOENT") {
+      if (!path.extname(reqPathname)) {
+        const indexPath = path.join(resolvedRoot, "index.html");
+        const data = await fs.readFile(indexPath);
+        res.writeHead(200, {
+          "Content-Type": MIME_TYPES[".html"],
+          "Content-Length": data.byteLength,
+        });
+        res.end(data);
+        return;
+      }
       sendJson(res, 404, {
         error: "NOT_FOUND",
         message: "Static asset not found.",
@@ -151,12 +234,55 @@ async function serveStaticFile(res, publicDir, reqPathname) {
 
 export async function createAppServer({
   dataFile = null,
-  repository = dataFile
-    ? createFileRepository({ filePath: dataFile })
-    : createInMemoryRepository(),
-  service = createTicketingService({ repository }),
+  authFile = null,
+  repository: suppliedRepository = null,
+  service: suppliedService = null,
+  holdDurationMs,
+  clock,
   publicDir = DEFAULT_PUBLIC_DIR,
+  allowRoleHeaders = false,
+  sessionTtlMs,
+  cookieSecure = process.env.COOKIE_SECURE === "true",
+  bootstrapAdminEmail = process.env.BOOTSTRAP_ADMIN_EMAIL,
+  bootstrapAdminPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD,
 } = {}) {
+  const repository =
+    suppliedRepository ??
+    (dataFile
+      ? createFileRepository({ filePath: dataFile })
+      : createInMemoryRepository());
+  const service =
+    suppliedService ??
+    createTicketingService({ repository, holdDurationMs, clock });
+  if (Boolean(bootstrapAdminEmail) !== Boolean(bootstrapAdminPassword)) {
+    throw new DomainError(
+      ErrorCodes.VALIDATION,
+      "BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD must be configured together."
+    );
+  }
+  const authRepository = createFileAuthRepository({
+    filePath:
+      authFile ??
+      process.env.AUTH_DATA_FILE ??
+      DEFAULT_AUTH_FILE,
+  });
+  await authRepository.load();
+  const authService = createAuthService({
+    repository: authRepository,
+    sessionTtlMs,
+    clock,
+  });
+  await authService.pruneExpiredSessions();
+  const pruneInterval = setInterval(() => {
+    authService.pruneExpiredSessions().catch(() => {});
+  }, 30 * 60 * 1000);
+  pruneInterval.unref?.();
+  if (bootstrapAdminEmail && bootstrapAdminPassword) {
+    await authService.bootstrapOperator(
+      bootstrapAdminEmail,
+      bootstrapAdminPassword
+    );
+  }
   const startedAt = Date.now();
   let persistenceInfo = { mode: repository.filePath ? "file" : "memory" };
 
@@ -169,12 +295,37 @@ export async function createAppServer({
     };
   }
 
+  const loginAttemptsByIp = new Map();
+  const LOGIN_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+  const LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 30;
+
+  function checkLoginRateLimit(ip) {
+    const now = Date.now();
+    const timestamps = (loginAttemptsByIp.get(ip) ?? []).filter(
+      (ts) => now - ts < LOGIN_RATE_LIMIT_WINDOW_MS
+    );
+    if (timestamps.length >= LOGIN_RATE_LIMIT_MAX_ATTEMPTS) {
+      throw new DomainError(
+        ErrorCodes.RATE_LIMIT,
+        "Too many login attempts. Please wait a minute before trying again."
+      );
+    }
+    timestamps.push(now);
+    loginAttemptsByIp.set(ip, timestamps);
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       const method = (req.method ?? "GET").toUpperCase();
       const pathname = url.pathname;
-      const actor = extractActorFromRequest(req);
+      const sessionToken = getCookie(req, SESSION_COOKIE_NAME);
+      const sessionUser = await authService.getSession(sessionToken);
+      const actor = extractActorFromRequest(
+        req,
+        sessionUser,
+        allowRoleHeaders
+      );
       const idempotencyKey =
         typeof req.headers["idempotency-key"] === "string"
           ? req.headers["idempotency-key"]
@@ -183,18 +334,126 @@ export async function createAppServer({
       if (method === "GET" && pathname === "/health") {
         sendJson(res, 200, {
           status: "ok",
-          build: 6,
+          build: 9,
           uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
           persistence: persistenceInfo,
         });
         return;
       }
 
-      if (method === "POST" && pathname === "/api/admin/flush") {
-        if (typeof repository.flush === "function") {
-          await repository.flush();
+      if (pathname.startsWith("/api/")) {
+        const isAuthPath =
+          pathname.startsWith("/api/auth/") &&
+          !(
+            (method === "POST" &&
+              ["/api/auth/register", "/api/auth/login"].includes(pathname)) ||
+            (method === "GET" && pathname === "/api/auth/session")
+          );
+        if (
+          isAuthPath &&
+          !sessionUser &&
+          !allowRoleHeaders
+        ) {
+          throw new DomainError(
+            ErrorCodes.UNAUTHENTICATED,
+            "Sign in to access account management."
+          );
         }
-        sendJson(res, 200, { flushed: true, persistence: persistenceInfo });
+        if (
+          !sessionUser &&
+          !allowRoleHeaders &&
+          !isPublicApiRoute(method, pathname)
+        ) {
+          throw new DomainError(
+            ErrorCodes.UNAUTHENTICATED,
+            "Sign in to continue."
+          );
+        }
+
+        if (method === "GET" && pathname === "/api/auth/session") {
+          sendJson(
+            res,
+            200,
+            sessionUser
+              ? { authenticated: true, user: sessionUser }
+              : { authenticated: false, user: null }
+          );
+          return;
+        }
+
+        if (method === "POST" && pathname === "/api/auth/register") {
+          const body = await readJsonBody(req);
+          const registration = await authService.register(body);
+          if (registration.pending) {
+            sendJson(res, 202, {
+              pending: true,
+              user: registration.user,
+            });
+            return;
+          }
+          setSessionCookie(res, registration, cookieSecure);
+          sendJson(res, 201, { user: registration.user });
+          return;
+        }
+
+        if (method === "POST" && pathname === "/api/auth/login") {
+          const clientIp = req.socket?.remoteAddress || "127.0.0.1";
+          checkLoginRateLimit(clientIp);
+          const body = await readJsonBody(req);
+          const session = await authService.login(body);
+          setSessionCookie(res, session, cookieSecure);
+          sendJson(res, 200, { user: session.user });
+          return;
+        }
+
+        if (method === "POST" && pathname === "/api/auth/logout") {
+          await authService.logout(sessionToken);
+          clearSessionCookie(res, cookieSecure);
+          sendJson(res, 200, { loggedOut: true });
+          return;
+        }
+
+        if (method === "GET" && pathname === "/api/auth/users") {
+          sendJson(res, 200, { users: authService.listUsers(actor) });
+          return;
+        }
+
+        const roleAssignmentMatch = pathname.match(
+          /^\/api\/auth\/users\/([^/]+)\/role$/
+        );
+        if (method === "PATCH" && roleAssignmentMatch) {
+          const userId = decodeURIComponent(roleAssignmentMatch[1]);
+          const body = await readJsonBody(req);
+          const user = await authService.updateUserRole(
+            userId,
+            body,
+            actor
+          );
+          sendJson(res, 200, { user });
+          return;
+        }
+      }
+
+      if (method === "POST" && pathname === "/api/admin/flush") {
+        const result = await service.flushPersistence({ actor });
+        sendJson(res, 200, { ...result, persistence: persistenceInfo });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/admin/holds/expire") {
+        const body = await readJsonBody(req);
+        const result = await service.expireHolds(body, { actor });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/revenue") {
+        sendJson(res, 200, service.getRevenueSummary({ actor }));
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/audit") {
+        sendJson(res, 200, { events: service.getAuditEvents({ actor }) });
         return;
       }
 
@@ -206,8 +465,19 @@ export async function createAppServer({
           const minPriceCents = parseOptionalIntQuery(url, "minPriceCents");
           const maxPriceCents = parseOptionalIntQuery(url, "maxPriceCents");
           const sortBy = url.searchParams.get("sortBy") ?? "byTitleAsc";
+          const limit = parseOptionalIntQuery(url, "limit") ?? 20;
+          const requestedPage = parseOptionalIntQuery(url, "page");
+          const offset =
+            parseOptionalIntQuery(url, "offset") ??
+            (requestedPage === null ? 0 : (requestedPage - 1) * limit);
+          if (limit === 0 || requestedPage === 0) {
+            throw new DomainError(
+              ErrorCodes.VALIDATION,
+              "limit must be positive and page must be a positive integer."
+            );
+          }
 
-          const events = service.getEvents(
+          const result = service.getEvents(
             {
               query,
               venue,
@@ -215,10 +485,12 @@ export async function createAppServer({
               minPriceCents,
               maxPriceCents,
               sortBy,
+              limit,
+              offset,
             },
             { actor }
           );
-          sendJson(res, 200, { events });
+          sendJson(res, 200, result);
           return;
         }
 
@@ -252,18 +524,39 @@ export async function createAppServer({
           }
           if (method === "POST") {
             const body = await readJsonBody(req);
-            const tier = await service.addTier(
-              { ...body, eventId },
+            const result = await service.addTicketTier(
+              eventId,
+              body,
               { actor, idempotencyKey }
             );
-            sendJson(res, 201, { tier });
+            sendJson(res, 201, result);
             return;
           }
+        }
+
+        const eventPublicationMatch = pathname.match(
+          /^\/api\/events\/([^/]+)\/(publish|unpublish)$/
+        );
+        if (method === "PATCH" && eventPublicationMatch) {
+          const eventId = decodeURIComponent(eventPublicationMatch[1]);
+          const event =
+            eventPublicationMatch[2] === "publish"
+              ? await service.publishEvent(eventId, { actor })
+              : await service.unpublishEvent(eventId, { actor });
+          sendJson(res, 200, { event });
+          return;
         }
 
         const waitlistJoinMatch = pathname.match(
           /^\/api\/events\/([^/]+)\/waitlist$/
         );
+        if (method === "GET" && waitlistJoinMatch) {
+          const eventId = decodeURIComponent(waitlistJoinMatch[1]);
+          sendJson(res, 200, {
+            entries: service.getWaitlist(eventId, { actor }),
+          });
+          return;
+        }
         if (method === "POST" && waitlistJoinMatch) {
           const eventId = decodeURIComponent(waitlistJoinMatch[1]);
           const body = await readJsonBody(req);
@@ -295,6 +588,24 @@ export async function createAppServer({
           return;
         }
 
+        if (method === "GET" && pathname === "/api/bookings") {
+          sendJson(res, 200, {
+            bookings: service.getOwnBookings({ actor }),
+          });
+          return;
+        }
+
+        const eventBookingsMatch = pathname.match(
+          /^\/api\/events\/([^/]+)\/bookings$/
+        );
+        if (method === "GET" && eventBookingsMatch) {
+          const eventId = decodeURIComponent(eventBookingsMatch[1]);
+          sendJson(res, 200, {
+            bookings: service.getBookingsForEvent(eventId, { actor }),
+          });
+          return;
+        }
+
         const bookingPayMatch = pathname.match(
           /^\/api\/bookings\/([^/]+)\/pay$/
         );
@@ -314,7 +625,23 @@ export async function createAppServer({
         );
         if (method === "POST" && bookingCancelMatch) {
           const idOrRef = decodeURIComponent(bookingCancelMatch[1]);
+          const body = await readJsonBody(req);
           const result = await service.cancelBooking(idOrRef, {
+            actor,
+            idempotencyKey,
+            reason: body.reason ?? null,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+
+        const bookingRefundMatch = pathname.match(
+          /^\/api\/bookings\/([^/]+)\/refund$/
+        );
+        if (method === "POST" && bookingRefundMatch) {
+          const idOrRef = decodeURIComponent(bookingRefundMatch[1]);
+          const body = await readJsonBody(req);
+          const result = await service.refundBooking(idOrRef, body, {
             actor,
             idempotencyKey,
           });
@@ -362,6 +689,10 @@ export async function createAppServer({
     }
   });
 
+  server.on("close", () => {
+    clearInterval(pruneInterval);
+  });
+
   return server;
 }
 
@@ -375,7 +706,7 @@ if (isDirectExecution) {
   const server = await createAppServer({ dataFile });
   server.listen(port, host, () => {
     console.log(
-      `Build 6 server listening on http://${host}:${port} (dataFile=${dataFile})`
+      `Build 9 server listening on http://${host}:${port} (dataFile=${dataFile})`
     );
   });
 }

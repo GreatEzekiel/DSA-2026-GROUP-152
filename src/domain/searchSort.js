@@ -109,10 +109,12 @@ export function searchEvents(events, query = "") {
 
   return list.filter((ev) => {
     const title = String(ev?.title ?? "").toLowerCase();
+    const city = String(ev?.city ?? "").toLowerCase();
     const venue = String(ev?.venue ?? "").toLowerCase();
     const description = String(ev?.description ?? "").toLowerCase();
     return (
       title.includes(normalized) ||
+      city.includes(normalized) ||
       venue.includes(normalized) ||
       description.includes(normalized)
     );

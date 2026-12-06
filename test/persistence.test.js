@@ -27,21 +27,41 @@ describe("Build 5: File-backed persistence across restarts", () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "ticketing-b5-"));
     storeFile = path.join(tempDir, "state.json");
 
-    server1 = await createAppServer({ dataFile: storeFile });
+    server1 = await createAppServer({
+      dataFile: storeFile,
+      allowRoleHeaders: true,
+    });
     await new Promise((resolve) => server1.listen(0, "127.0.0.1", resolve));
     const url1 = `http://127.0.0.1:${server1.address().port}`;
 
     const evRes = await fetch(`${url1}/api/events`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: "Persisted Summit", venue: "Lagos" }),
+      headers: {
+        "Content-Type": "application/json",
+        "x-role": "ORGANIZER",
+      },
+      body: JSON.stringify({
+        title: "Persisted Summit",
+        city: "Lagos",
+        venue: "Lagos",
+        startsAt: "2030-01-01T10:00:00.000Z",
+      }),
     });
     assert.equal(evRes.status, 201);
     const { event } = await evRes.json();
 
+    const publishRes = await fetch(`${url1}/api/events/${event.id}/publish`, {
+      method: "PATCH",
+      headers: { "x-role": "ORGANIZER" },
+    });
+    assert.equal(publishRes.status, 200);
+
     const tierRes = await fetch(`${url1}/api/events/${event.id}/tiers`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-role": "ORGANIZER",
+      },
       body: JSON.stringify({ name: "Standard", priceCents: 200000, capacity: 4 }),
     });
     assert.equal(tierRes.status, 201);
@@ -60,11 +80,17 @@ describe("Build 5: File-backed persistence across restarts", () => {
     assert.equal(bookRes.status, 201);
     const { booking } = await bookRes.json();
 
-    await fetch(`${url1}/api/admin/flush`, { method: "POST" });
+    await fetch(`${url1}/api/admin/flush`, {
+      method: "POST",
+      headers: { "x-role": "OPERATOR", "x-actor-id": "operator_1" },
+    });
     await new Promise((resolve) => server1.close(resolve));
     server1 = null;
 
-    server2 = await createAppServer({ dataFile: storeFile });
+    server2 = await createAppServer({
+      dataFile: storeFile,
+      allowRoleHeaders: true,
+    });
     await new Promise((resolve) => server2.listen(0, "127.0.0.1", resolve));
     const url2 = `http://127.0.0.1:${server2.address().port}`;
 

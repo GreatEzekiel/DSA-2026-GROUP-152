@@ -1,4 +1,4 @@
-import { describe, it, after } from "node:test";
+import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createAppServer } from "../src/server/createAppServer.js";
 
@@ -6,23 +6,26 @@ describe("Build 4: In-Memory REST API with DI & Repository", () => {
   let server;
   let baseUrl;
 
-  after(async () => {
+  afterEach(async () => {
     if (server) {
       await new Promise((resolve) => server.close(resolve));
+      server = null;
     }
   });
 
   it("supports creating events & tiers, booking tickets, and looking up by reference", async () => {
-    server = createAppServer();
+    server = await createAppServer({ allowRoleHeaders: true });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
 
     const createEvRes = await fetch(`${baseUrl}/api/events`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-role": "ORGANIZER" },
       body: JSON.stringify({
         title: "Lagos Optimization Forum",
+        city: "Lagos",
         venue: "Victoria Island, Lagos",
+        startsAt: "2030-01-01T10:00:00.000Z",
       }),
     });
     assert.equal(createEvRes.status, 201);
@@ -30,7 +33,7 @@ describe("Build 4: In-Memory REST API with DI & Repository", () => {
 
     const createTierRes = await fetch(`${baseUrl}/api/events/${event.id}/tiers`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-role": "ORGANIZER" },
       body: JSON.stringify({
         name: "Regular",
         priceCents: 250000,
@@ -39,6 +42,12 @@ describe("Build 4: In-Memory REST API with DI & Repository", () => {
     });
     assert.equal(createTierRes.status, 201);
     const { tier } = await createTierRes.json();
+
+    const publishRes = await fetch(`${baseUrl}/api/events/${event.id}/publish`, {
+      method: "PATCH",
+      headers: { "x-role": "ORGANIZER" },
+    });
+    assert.equal(publishRes.status, 200);
 
     const bookRes = await fetch(`${baseUrl}/api/bookings`, {
       method: "POST",
@@ -63,20 +72,31 @@ describe("Build 4: In-Memory REST API with DI & Repository", () => {
   });
 
   it("returns 409 on SOLD_OUT and 404 on unknown booking reference", async () => {
-    server = createAppServer();
+    server = await createAppServer({ allowRoleHeaders: true });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
 
     const evRes = await fetch(`${baseUrl}/api/events`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: "Sold Out Test", venue: "Ikeja" }),
+      headers: { "Content-Type": "application/json", "x-role": "ORGANIZER" },
+      body: JSON.stringify({
+        title: "Sold Out Test",
+        city: "Lagos",
+        venue: "Ikeja",
+        startsAt: "2030-01-01T10:00:00.000Z",
+      }),
     });
     const { event } = await evRes.json();
 
+    const publishRes = await fetch(`${baseUrl}/api/events/${event.id}/publish`, {
+      method: "PATCH",
+      headers: { "x-role": "ORGANIZER" },
+    });
+    assert.equal(publishRes.status, 200);
+
     const tierRes = await fetch(`${baseUrl}/api/events/${event.id}/tiers`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-role": "ORGANIZER" },
       body: JSON.stringify({ name: "VIP", priceCents: 100000, capacity: 1 }),
     });
     const { tier } = await tierRes.json();

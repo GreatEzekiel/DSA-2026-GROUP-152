@@ -1,6 +1,7 @@
 import { DomainError, ErrorCodes } from "../domain/errors.js";
 
 export const Roles = Object.freeze({
+  OPERATOR: "OPERATOR",
   ORGANIZER: "ORGANIZER",
   ATTENDEE: "ATTENDEE",
   STAFF: "STAFF",
@@ -9,14 +10,22 @@ export const Roles = Object.freeze({
 export const Actions = Object.freeze({
   EVENT_CREATE: "EVENT_CREATE",
   EVENT_READ: "EVENT_READ",
+  EVENT_PUBLISH: "EVENT_PUBLISH",
+  USER_MANAGE: "USER_MANAGE",
   TIER_CREATE: "TIER_CREATE",
   BOOKING_CREATE: "BOOKING_CREATE",
   BOOKING_READ: "BOOKING_READ",
   BOOKING_PAY: "BOOKING_PAY",
   BOOKING_CANCEL: "BOOKING_CANCEL",
   BOOKING_LIST_EVENT: "BOOKING_LIST_EVENT",
+  BOOKING_LIST_OWN: "BOOKING_LIST_OWN",
   WAITLIST_JOIN: "WAITLIST_JOIN",
   TICKET_SCAN: "TICKET_SCAN",
+  BOOKING_REFUND: "BOOKING_REFUND",
+  REVENUE_READ: "REVENUE_READ",
+  OPERATIONS_READ: "OPERATIONS_READ",
+  HOLD_SWEEP: "HOLD_SWEEP",
+  PERSISTENCE_FLUSH: "PERSISTENCE_FLUSH",
 });
 
 /* Normalize actor context from headers or explicit objects.
@@ -53,6 +62,10 @@ export function authorizeAction(actorInput, action, context = {}) {
   const actor = normalizeActor(actorInput);
   const { event = null, booking = null } = context;
 
+  if (actor.role === Roles.OPERATOR) {
+    return actor;
+  }
+
   if (actor.role === Roles.ORGANIZER) {
     if (action === Actions.TICKET_SCAN) {
       throw new DomainError(
@@ -60,14 +73,39 @@ export function authorizeAction(actorInput, action, context = {}) {
         "Organizers cannot perform door ticket scans."
       );
     }
+    if (
+      [
+        Actions.TIER_CREATE,
+        Actions.EVENT_PUBLISH,
+      ].includes(action) &&
+      event &&
+      event.organizerId !== actor.actorId
+    ) {
+      throw new DomainError(
+        ErrorCodes.FORBIDDEN,
+        `Organizer ${actor.actorId} does not own event ${event.id}.`
+      );
+    }
+    if (
+      [
+        Actions.REVENUE_READ,
+        Actions.OPERATIONS_READ,
+        Actions.HOLD_SWEEP,
+        Actions.PERSISTENCE_FLUSH,
+        Actions.USER_MANAGE,
+        Actions.BOOKING_LIST_OWN,
+      ].includes(action)
+    ) {
+      throw new DomainError(
+        ErrorCodes.FORBIDDEN,
+        `Organizer role is not permitted to perform ${action}.`
+      );
+    }
     if (action === Actions.BOOKING_LIST_EVENT && event) {
-      const ownsEvent =
-        event.organizerId === actor.actorId ||
-        actor.assignedEventIds.includes(event.id);
-      if (!ownsEvent) {
+      if (event.organizerId !== actor.actorId) {
         throw new DomainError(
           ErrorCodes.FORBIDDEN,
-          `Organizer ${actor.actorId} is not assigned to event ${event.id}.`
+          `Organizer ${actor.actorId} does not own event ${event.id}.`
         );
       }
     }
@@ -94,9 +132,15 @@ export function authorizeAction(actorInput, action, context = {}) {
   /* ATTENDEE permissions */
   if (
     action === Actions.EVENT_CREATE ||
+    action === Actions.EVENT_PUBLISH ||
+    action === Actions.USER_MANAGE ||
     action === Actions.TIER_CREATE ||
     action === Actions.BOOKING_LIST_EVENT ||
-    action === Actions.TICKET_SCAN
+    action === Actions.TICKET_SCAN ||
+    action === Actions.REVENUE_READ ||
+    action === Actions.OPERATIONS_READ ||
+    action === Actions.HOLD_SWEEP ||
+    action === Actions.PERSISTENCE_FLUSH
   ) {
     throw new DomainError(
       ErrorCodes.FORBIDDEN,
@@ -104,7 +148,16 @@ export function authorizeAction(actorInput, action, context = {}) {
     );
   }
 
-  if (action === Actions.BOOKING_READ && booking && actor.actorId !== "anonymous") {
+  if (
+    [
+      Actions.BOOKING_READ,
+      Actions.BOOKING_PAY,
+      Actions.BOOKING_CANCEL,
+      Actions.BOOKING_REFUND,
+    ].includes(action) &&
+    booking &&
+    actor.actorId !== "anonymous"
+  ) {
     const isOwner =
       booking.ownerId === actor.actorId ||
       booking.attendeeName?.toLowerCase() === actor.actorId.toLowerCase();
@@ -130,7 +183,7 @@ export function createIdempotencyStore() {
 
   async function execute({ scope, key, payload, fn }) {
     if (key === undefined || key === null || String(key).trim().length === 0) {
-      return await fn();
+      return { value: await fn(), replayed: false };
     }
 
     const cleanKey = String(key).trim();

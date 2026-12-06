@@ -127,3 +127,123 @@ Scoped `STAFF` ticket scanning strictly to `assignedEventIds` and added payload 
 ### What I Changed
 
 Added RBAC and idempotency modules, wired them into the service and HTTP server, added `AccessControlPanel.jsx` and `test/accessIdempotency.test.js`, and logged Build 6 in `docs/ai-log.md` on branch `build-6`.
+
+## Build 9 — Final Capstone Integration & Verification
+
+### What I Asked
+
+Integrate the Builds 1–8 capabilities into a role-aware React + Tailwind console, verify the full persisted booking lifecycle over HTTP, document the production runbook and architecture, and keep `src/domain/` free of HTTP, filesystem, SQL, and React dependencies while preserving whole-cent money rules.
+
+### What Came Back
+
+The console now shares a configurable API base URL and role/actor/assigned-event/idempotency context across the panels. The server/application flow supports expiring holds, FIFO waitlist promotion, assigned staff scans, partial or full whole-cent refunds, revenue summaries, and audit inspection. The file repository restores public event, tier, and booking IDs and lifecycle state across restarts. Added `test/e2eCapstone.test.js`, a full README runbook, and the final architecture/lifecycle diagrams.
+
+### What Was Wrong (or "Nothing")
+
+- Mutations without an idempotency key returned a different shape than keyed mutations, causing missing event/booking response values. Both paths now return the same `{ value, replayed }` result.
+- File hydration regenerated public IDs and did not retain booking lifecycle details. The repository now maps stored public IDs to pure-domain IDs and rehydrates terminal seat releases and waitlist state.
+- Existing server tests did not await the asynchronous server factory or close each test server; their setup and cleanup now match the factory contract and avoid leaked listeners.
+
+### What I Changed
+
+Integrated `src/App.jsx` and the ticketing panels, added shared API header/request helpers and waitlist/operations panels, completed the application and repository lifecycle operations, added the `/api/revenue`, `/api/audit`, and hold-expiration endpoints, and configured Vite's API proxy plus `npm run server` / `npm start`. Added the Build 9 HTTP lifecycle/restart test and updated runbook and architecture documentation. Verified with `npm test` (16 passing), `npm run test:e2e`, `npm run lint`, and `npm run build` on branch `build-9`.
+
+## Organizer “My events” — Drafts, Tiers, Publication & Pagination
+
+### What I Asked
+
+Add the Organizer event-management flow to the existing JSON-backed Build 9 app: create an unpublished draft without tiers, manage tiers inline with whole-kobo prices and sold counts, publish/unpublish events, paginate the organizer catalog, and keep public attendee discovery limited to published events.
+
+### What Came Back
+
+Added a dedicated `My events` dashboard and top bar, organizer-scoped paginated event APIs, tier and publication endpoints, repository persistence for city/publication/organizer metadata, and HTTP coverage for drafts, sold counts, visibility, pagination, and restart recovery.
+
+### What Was Wrong (or “Nothing”)
+
+- The original service required no event city or start time and had no publication state. Event creation now validates the organizer form's required fields and defaults to unpublished, while the domain remains independent of transport and persistence.
+- Tier availability was present but there was no serialized sold count or organizer ownership filter. The service now derives `soldCount` from integer seat capacity and availability, and organizer reads are scoped to their actor ID.
+
+### What I Changed
+
+Implemented `src/pages/OrganizerEventsPage.jsx`, `src/components/Navbar.jsx`, and organizer API client methods; updated the domain event metadata, both repositories, service authorization/serialization, and HTTP routes; added `test/organizerEvents.test.js`; and updated the README and architecture guide. Verified the full test suite, lint, and production build.
+
+## EventPulse.ng — Public Front Page and Local Account Login
+
+### What I Asked
+
+Add a formal public front page and real login to the existing EventPulse.ng application. Use local email/password accounts, keep public registration at Attendee privilege, and bootstrap the first Operator from deployment environment values so elevated roles are granted intentionally.
+
+### What Came Back
+
+Added a public event landing page, dedicated `/login` sign-in/sign-up experience, scrypt password hashes, persisted revocable HttpOnly sessions, authenticated account role management, and an Operator account console. The server now derives role, actor ID, and Staff assignments from the stored account session rather than trusting request headers.
+
+### What Was Wrong (or “Nothing”)
+
+- The previous UI let a caller select `x-role` directly and had no accounts or session persistence. Normal server requests now require a verified account session for protected APIs; role headers are ignored unless the explicit test-only `allowRoleHeaders` option is enabled.
+- The production static server did not serve client-side routes directly. Extensionless paths such as `/login` now fall back to the built app entry point.
+
+### What I Changed
+
+Added `src/application/authService.js`, `src/infrastructure/fileAuthRepository.js`, the landing/login pages, and the Operator account management panel. Added registration, login, session, logout, and role-assignment API routes; documented the bootstrap/HTTPS settings; ignored local auth data; and added auth and login-route tests.
+
+## EventPulse.ng — Customer-Facing Navigation and Demo Catalog
+
+### What I Asked
+
+Replace build-oriented labels and technical health details in the signed-in experience with clear event discovery, booking, organizer, and staff actions. Provide event and ticket choices for testing.
+
+### What Came Back
+
+The attendee experience now opens on event discovery with prices in Naira and a clear “Choose tickets” action. Build badges, raw health data, and the organizer API URL field were removed from normal screens. Added an idempotent `npm run seed:demo` command that creates 100 clearly labeled, published local demo events with multiple ticket tiers, while refusing to mix sample data into a non-demo catalog.
+
+### What Was Wrong (or “Nothing”)
+
+The live API catalog contained zero published events, so the booking dropdowns had no options. The booking screen now explains the empty state, and the demo seed is explicit rather than inserting fictitious events automatically into a real catalog.
+
+### What I Changed
+
+Updated the role-aware app shell and customer-facing event, booking, waitlist, and operations panels; added `scripts/seedDemoData.js` and focused seed tests; documented how to seed and restart the API; and verified tests, lint, production build, and the signed-in UI.
+
+## EventPulse.ng — Role-Specific Registration and Workspaces
+
+### What I Asked
+
+Use the role guidance in `Software development.pdf` to give Attendees, Organizers, Staff, and Operators separate account-creation and sign-in paths, distinct workspaces, and access limited to the data and actions each role needs.
+
+### What Came Back
+
+Attendees can register and immediately browse, book, and view their own tickets. Organizer and Staff registrations are held for Operator approval; Organizer registration records an organization name, and Staff activation requires at least one assigned event. Organizers can view bookings only for events they own, while Staff see a dedicated assigned-event ticket scanner.
+
+### What Was Wrong (or “Nothing”)
+
+- Elevated roles could not submit their own account requests. Public registration now rejects Operator requests, records Organizer/Staff requests as pending, and issues no session until approval.
+- Attendee booking references were private, but there was no personal ticket list. Added an account-scoped ticket endpoint and a “My tickets” view that never returns another attendee's bookings.
+- Staff saw event refresh controls despite being restricted to door scanning. Removed event/tier loading and general controls from the Staff workspace.
+
+### What I Changed
+
+Added role-specific registration forms and pending approval states, Operator approval UI and Staff assignment validation, Organizer-owned event booking lists, and an Attendee-only ticket history. Updated role access checks, API routes, focused registration/privacy tests, the runbook, and architecture documentation.
+
+
+## Final Submission — Capstone Verification, Documentation & Production Polish
+
+### What I Asked
+
+Prepare the EventPulse.ng capstone for final project submission: audit test coverage, verify all 28 automated test suites, fix any assertion mismatches in the demo seed test, update the root README.md with comprehensive group, architectural, algorithmic, and runbook documentation, update user stories for all builds, verify build and linting pipelines, and prepare a clean git commit.
+
+### What Came Back
+
+- Corrected the demo seed assertion in `test/demoSeed.test.js` to match the 200 published events across 20 Nigerian cities generated by `scripts/seedDemoData.js`.
+- Verified 100% test pass rate across all 28 test suites (`node --test`), the end-to-end lifecycle test (`npm run test:e2e`), the 5-minute interactive presentation script (`npm run demo:5min`), the Build 1 domain demo (`npm run demo`), and the Map vs Array performance benchmark (`npm run benchmark`).
+- Verified zero ESLint errors (`npm run lint`) and clean Vite client production build (`npm run build`).
+- Expanded `README.md` to provide full capstone documentation: group attribution (Group 152), architectural layer separation, pure domain invariants, data structure & algorithmic complexity analysis ($O(1)$ linked-list queue, $O(n \log n)$ stable merge sort, $O(1)$ reference map), complete REST API reference, RBAC permission matrix, 5-minute presentation guide, and verification runbooks.
+- Expanded `docs/user-stories.md` with complete user stories and acceptance criteria spanning Builds 1 through 9.
+
+### What Was Wrong (or “Nothing”)
+
+- `test/demoSeed.test.js` was asserting `events.length === 100` from an earlier 10-city iteration, but `scripts/seedDemoData.js` had been expanded to 20 cities (200 events). Corrected the expected assertion to 200, matching the implementation and documentation.
+- Ignored environment files (`.env*`) in `.gitignore` to prevent secret leaks during evaluation.
+
+### What I Changed
+
+Updated `test/demoSeed.test.js`, `.gitignore`, `README.md`, `docs/user-stories.md`, and this `docs/ai-log.md`. Verified all test, benchmark, demo, lint, and build commands before final submission.
