@@ -391,7 +391,7 @@ Use the button below to create the full-stack Node.js service from this GitHub r
 
 The Render Blueprint is in [`render.yaml`](./render.yaml). It builds the Vite frontend and runs the Node.js API server together on a free Frankfurt web service. During setup, enter a unique `BOOTSTRAP_ADMIN_EMAIL` and strong `BOOTSTRAP_ADMIN_PASSWORD` in Render; do not use the example credentials from `.env.example`.
 
-**Expected app URL after deployment:** [https://eventpulse-ng-dsa-2026-group-152.onrender.com](https://eventpulse-ng-dsa-2026-group-152.onrender.com). This link becomes live only after Render creates and successfully deploys the service. If Render assigns a different URL, use the URL shown in the Render dashboard.
+**Live app:** [https://eventpulse-ng-dsa-2026-group-152.onrender.com](https://eventpulse-ng-dsa-2026-group-152.onrender.com). The `/health` endpoint returns `{"status":"ok","build":9}`.
 
 > **Free-plan storage warning:** This deployment writes account and event data to temporary storage. Render's free service filesystem is not persistent, so data can be lost after a restart or redeploy. Use this only for a demo with test data; persistent storage requires a paid service and disk.
 
