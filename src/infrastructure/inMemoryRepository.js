@@ -9,15 +9,12 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
   const eventIndex = new Map();
   const tierIndex = new Map();
   const bookingIndex = new Map();
+  const bookingReferenceIndex = new Map();
 
   function createEvent(input) {
     const created = store.createEvent(input);
-    const indexed = {
-      ...created,
-      organizerId: input?.organizerId ?? null,
-    };
-    eventIndex.set(created.id, indexed);
-    return { ...indexed, tierIds: [...created.tierIds] };
+    eventIndex.set(created.id, { ...created });
+    return { ...created, tierIds: [...created.tierIds] };
   }
 
   function findEventById(eventId) {
@@ -29,6 +26,16 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
     }
     const found = eventIndex.get(eventId.trim());
     return found ? { ...found, tierIds: [...found.tierIds] } : null;
+  }
+
+  function updateEvent(eventId, updates) {
+    const current = eventIndex.get(eventId);
+    if (!current) {
+      throw new DomainError(ErrorCodes.NOT_FOUND, `Event not found: ${eventId}`);
+    }
+    const updated = { ...current, ...updates };
+    eventIndex.set(eventId, updated);
+    return { ...updated, tierIds: [...updated.tierIds] };
   }
 
   function listEvents() {
@@ -91,6 +98,7 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
   function bookTickets(input) {
     const booking = store.bookTickets(input);
     bookingIndex.set(booking.id, { ...booking });
+    bookingReferenceIndex.set(booking.reference.toUpperCase(), booking.id);
     const avail = store.getTierAvailability(booking.tierId);
     const cachedTier = tierIndex.get(booking.tierId);
     if (cachedTier) {
@@ -102,7 +110,7 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
     return { ...booking };
   }
 
-  function findBookingByIdOrRef(idOrRef) {
+  function getBookingRecord(idOrRef) {
     if (typeof idOrRef !== "string" || idOrRef.trim().length === 0) {
       throw new DomainError(
         ErrorCodes.VALIDATION,
@@ -110,20 +118,24 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
       );
     }
     const clean = idOrRef.trim();
-    if (bookingIndex.has(clean)) {
-      return { ...bookingIndex.get(clean) };
-    }
-    const byRef = store.findBookingByReference(clean);
-    if (byRef) {
-      bookingIndex.set(byRef.id, { ...byRef });
-      return { ...byRef };
-    }
-    return null;
+    const id = bookingIndex.has(clean)
+      ? clean
+      : bookingReferenceIndex.get(clean.toUpperCase());
+    return id ? bookingIndex.get(id) ?? null : null;
+  }
+
+  function findBookingByIdOrRef(idOrRef) {
+    const found = getBookingRecord(idOrRef);
+    if (found) return { ...found };
+    const byRef = store.findBookingByReference(idOrRef);
+    return byRef ? { ...byRef } : null;
   }
 
   function cancelBooking(idOrRef) {
     const result = store.cancelBooking(idOrRef);
-    bookingIndex.set(result.booking.id, { ...result.booking });
+    const current = getBookingRecord(idOrRef) ?? result.booking;
+    const booking = { ...current, ...result.booking };
+    bookingIndex.set(booking.id, booking);
     const cachedTier = tierIndex.get(result.booking.tierId);
     if (cachedTier) {
       tierIndex.set(result.booking.tierId, {
@@ -131,37 +143,49 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
         availableSeats: result.availableSeats,
       });
     }
-    return result;
-  }
-
-  function updateBooking(booking, { releaseSeats = false } = {}) {
-    const releasedSeats = releaseSeats
-      ? store.releaseBookingSeats(booking.id)
-      : 0;
-    const updated = store.updateBooking({
-      ...booking,
-      seatAllocationActive: releaseSeats
-        ? false
-        : booking.seatAllocationActive,
-    });
-    bookingIndex.set(updated.id, { ...updated });
-    const cachedTier = tierIndex.get(updated.tierId);
-    if (cachedTier) {
-      const availability = store.getTierAvailability(updated.tierId);
-      tierIndex.set(updated.tierId, {
-        ...cachedTier,
-        availableSeats: availability.availableSeats,
-      });
-    }
-    return { booking: { ...updated }, releasedSeats };
-  }
-
-  function listBookings() {
-    return store.listBookings();
+    return { ...result, booking: { ...booking } };
   }
 
   function joinWaitlist(input) {
     return store.joinWaitlist(input);
+  }
+
+  function promoteNextWaitlist(eventId) {
+    const result = store.promoteNextWaitlist(eventId);
+    if (!result) return null;
+    bookingIndex.set(result.booking.id, { ...result.booking });
+    bookingReferenceIndex.set(result.booking.reference.toUpperCase(), result.booking.id);
+    const cachedTier = tierIndex.get(result.booking.tierId);
+    if (cachedTier) {
+      const availability = store.getTierAvailability(result.booking.tierId);
+      tierIndex.set(result.booking.tierId, {
+        ...cachedTier,
+        availableSeats: availability.availableSeats,
+      });
+    }
+    return result;
+  }
+
+  function updateBooking(idOrRef, updates) {
+    const current = getBookingRecord(idOrRef);
+    if (!current) {
+      throw new DomainError(
+        ErrorCodes.NOT_FOUND,
+        `Booking not found: ${idOrRef}`
+      );
+    }
+    const updated = { ...current, ...updates };
+    bookingIndex.set(updated.id, updated);
+    bookingReferenceIndex.set(updated.reference.toUpperCase(), updated.id);
+    return { ...updated };
+  }
+
+  function listBookings() {
+    return Array.from(bookingIndex.values()).map((booking) => ({ ...booking }));
+  }
+
+  function listWaitlist(eventId) {
+    return store.listWaitlist(eventId);
   }
 
   function peekNextWaitlist(eventId) {
@@ -171,6 +195,7 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
   return {
     createEvent,
     findEventById,
+    updateEvent,
     listEvents,
     addTier,
     updateTier,
@@ -179,9 +204,11 @@ export function createInMemoryRepository({ store = createStore() } = {}) {
     bookTickets,
     findBookingByIdOrRef,
     cancelBooking,
+    promoteNextWaitlist,
     updateBooking,
     listBookings,
     joinWaitlist,
+    listWaitlist,
     peekNextWaitlist,
   };
 }

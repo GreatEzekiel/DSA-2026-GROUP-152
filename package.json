@@ -8,17 +8,26 @@
   },
   "scripts": {
     "dev": "vite",
+    "dev:all": "node scripts/devAll.js",
+    "start": "node src/server/createAppServer.js",
+    "server": "node src/server/createAppServer.js",
     "build": "vite build",
     "lint": "eslint .",
     "demo": "node scripts/demo.js",
+    "demo:5min": "node scripts/demo5min.js",
+    "seed:demo": "node scripts/seedDemoData.js",
+    "seed:demo:accounts": "node scripts/seedDemoAccounts.js",
     "benchmark": "node scripts/benchmark-lookup.js",
     "test": "node --test",
+    "test:e2e": "node --test test/e2eCapstone.test.js",
     "preview": "vite preview"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
+    "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "server": "^1.0.42",
     "tailwindcss": "^4.3.5"
   },
   "devDependencies": {

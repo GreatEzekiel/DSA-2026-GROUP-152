@@ -25,6 +25,7 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
   it("expires stale holds, safely updates tiers, and returns structured audit data", async () => {
     server = await createAppServer({
       logger: (entry) => requestLogs.push(entry),
+      allowRoleHeaders: true,
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -32,6 +33,11 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
       "Content-Type": "application/json",
       "x-role": "ORGANIZER",
       "x-actor-id": "org_ops",
+    };
+    const operatorHeaders = {
+      ...organizerHeaders,
+      "x-role": "OPERATOR",
+      "x-actor-id": "operator_ops",
     };
 
     const healthResponse = await fetch(`${baseUrl}/health`, {
@@ -42,10 +48,21 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
     const eventResponse = await fetch(`${baseUrl}/api/events`, {
       method: "POST",
       headers: organizerHeaders,
-      body: JSON.stringify({ title: "Operations Summit", venue: "Hall A" }),
+      body: JSON.stringify({
+        title: "Operations Summit",
+        city: "Lagos",
+        venue: "Hall A",
+        startsAt: "2030-01-01T10:00:00.000Z",
+      }),
     });
     assert.equal(eventResponse.status, 201);
     const { event } = await eventResponse.json();
+
+    const publishResponse = await fetch(
+      `${baseUrl}/api/events/${event.id}/publish`,
+      { method: "PATCH", headers: organizerHeaders }
+    );
+    assert.equal(publishResponse.status, 200);
 
     const tierResponse = await fetch(`${baseUrl}/api/events/${event.id}/tiers`, {
       method: "POST",
@@ -125,7 +142,7 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
 
     const defaultSweepResponse = await fetch(
       `${baseUrl}/api/admin/holds/expire`,
-      { method: "POST", headers: organizerHeaders, body: JSON.stringify({}) }
+      { method: "POST", headers: operatorHeaders, body: JSON.stringify({}) }
     );
     assert.equal(defaultSweepResponse.status, 200);
     assert.equal((await defaultSweepResponse.json()).expiredCount, 0);
@@ -135,7 +152,7 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
       `${baseUrl}/api/admin/holds/expire`,
       {
         method: "POST",
-        headers: organizerHeaders,
+        headers: operatorHeaders,
         body: JSON.stringify({ olderThanMs: 1 }),
       }
     );
@@ -146,13 +163,14 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
     assert.equal(sweep.bookings[0].status, "EXPIRED");
 
     const tiersResponse = await fetch(
-      `${baseUrl}/api/events/${event.id}/tiers`
+      `${baseUrl}/api/events/${event.id}/tiers`,
+      { headers: organizerHeaders }
     );
     const { tiers } = await tiersResponse.json();
     assert.equal(tiers[0].availableSeats, 5);
 
     const auditResponse = await fetch(`${baseUrl}/api/admin/audit`, {
-      headers: organizerHeaders,
+      headers: operatorHeaders,
     });
     assert.equal(auditResponse.status, 200);
     const { events } = await auditResponse.json();
@@ -162,7 +180,7 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
 
     const expiredLookupResponse = await fetch(
       `${baseUrl}/api/bookings/${encodeURIComponent(booking.reference)}`,
-      { headers: organizerHeaders }
+      { headers: operatorHeaders }
     );
     assert.equal((await expiredLookupResponse.json()).booking.status, "EXPIRED");
 
@@ -197,6 +215,7 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
     persistenceServer = await createAppServer({
       dataFile,
       logger: () => {},
+      allowRoleHeaders: true,
     });
     await new Promise((resolve) =>
       persistenceServer.listen(0, "127.0.0.1", resolve)
@@ -206,9 +225,20 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
     const eventResponse = await fetch(`${firstUrl}/api/events`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ title: "Restart Check", venue: "Hall B" }),
+      body: JSON.stringify({
+        title: "Restart Check",
+        city: "Lagos",
+        venue: "Hall B",
+        startsAt: "2030-01-01T10:00:00.000Z",
+      }),
     });
     const { event } = await eventResponse.json();
+    const publishResponse = await fetch(
+      `${firstUrl}/api/events/${event.id}/publish`,
+      { method: "PATCH", headers }
+    );
+    assert.equal(publishResponse.status, 200);
+
     const tierResponse = await fetch(
       `${firstUrl}/api/events/${event.id}/tiers`,
       {
@@ -218,6 +248,16 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
       }
     );
     const { tier } = await tierResponse.json();
+    const tierUpdateResponse = await fetch(
+      `${firstUrl}/api/tiers/${tier.id}`,
+      {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ priceCents: 600, capacity: 3 }),
+      }
+    );
+    assert.equal(tierUpdateResponse.status, 200);
+
     const bookingResponse = await fetch(`${firstUrl}/api/bookings`, {
       method: "POST",
       headers: { ...headers, "x-role": "ATTENDEE", "x-actor-id": "att_restart" },
@@ -230,19 +270,24 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
     });
     assert.equal(bookingResponse.status, 201);
 
+    const operatorHeaders = {
+      ...headers,
+      "x-role": "OPERATOR",
+      "x-actor-id": "operator_restart",
+    };
     await new Promise((resolve) => setTimeout(resolve, 5));
     const expireResponse = await fetch(
       `${firstUrl}/api/admin/holds/expire`,
       {
         method: "POST",
-        headers,
+        headers: operatorHeaders,
         body: JSON.stringify({ olderThanMs: 0 }),
       }
     );
     assert.equal(expireResponse.status, 200);
     await fetch(`${firstUrl}/api/admin/flush`, {
       method: "POST",
-      headers,
+      headers: operatorHeaders,
     });
     await new Promise((resolve) => persistenceServer.close(resolve));
     persistenceServer = null;
@@ -259,6 +304,6 @@ describe("Build 8: Operations, tier updates, and audit trail", () => {
       headers,
     });
     const { events: persistedEvents } = await eventsResponse.json();
-    assert.equal(persistedEvents[0].tiers[0].availableSeats, 2);
+    assert.equal(persistedEvents[0].tiers[0].availableSeats, 3);
   });
 });

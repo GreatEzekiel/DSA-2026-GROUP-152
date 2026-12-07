@@ -84,11 +84,15 @@ describe("Build 3: HTTP Server (/health & static files)", () => {
     assert.equal(healthRes.status, 200);
     const healthJson = await healthRes.json();
     assert.equal(healthJson.status, "ok");
-    assert.equal(healthJson.build, 8);
+    assert.equal(healthJson.build, 9);
 
     const staticRes = await fetch(`${baseUrl}/`);
     assert.equal(staticRes.status, 200);
     const html = await staticRes.text();
     assert.match(html, /Hello Static Build 3/);
+
+    const loginPageRes = await fetch(`${baseUrl}/login`);
+    assert.equal(loginPageRes.status, 200);
+    assert.match(await loginPageRes.text(), /Hello Static Build 3/);
   });
 });

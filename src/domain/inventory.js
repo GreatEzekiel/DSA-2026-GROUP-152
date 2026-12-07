@@ -69,18 +69,25 @@ export function createStore() {
     return queue;
   }
 
-  function createEvent({ title, venue = "", startsAt = null } = {}) {
+  function createEvent({
+    title,
+    city = "",
+    venue = "",
+    startsAt = null,
+    published = false,
+    organizerId = null,
+  } = {}) {
     const cleanTitle = assertNonEmptyString(title, "title");
     const cleanVenue = typeof venue === "string" ? venue.trim() : "";
-    if (cleanVenue.length === 0 && arguments.length > 0 && "venue" in arguments[0]) {
-      throw new DomainError(ErrorCodes.VALIDATION, "venue cannot be blank.");
-    }
 
     const event = {
       id: newId("evt"),
       title: cleanTitle,
+      city: typeof city === "string" ? city.trim() : "",
       venue: cleanVenue,
       startsAt,
+      published: published === true,
+      organizerId,
       tierIds: [],
       createdAt: new Date().toISOString(),
     };
@@ -400,6 +407,37 @@ export function createStore() {
     return next ? { ...next } : null;
   }
 
+  function listWaitlist(eventId) {
+    const event = getEventOrThrow(eventId);
+    const queue = waitlistsByEventId.get(event.id);
+    return (queue?.toArray() ?? []).map((entry) => ({ ...entry }));
+  }
+
+  function promoteNextWaitlist(eventId) {
+    const event = getEventOrThrow(eventId);
+    const queue = waitlistsByEventId.get(event.id);
+    const entry = queue?.peek();
+    if (!entry) return null;
+
+    const candidateTiers = entry.tierId
+      ? [getTierOrThrow(entry.tierId)]
+      : event.tierIds.map((id) => getTierOrThrow(id));
+    const tier = candidateTiers.find(
+      (candidate) =>
+        candidate.eventId === event.id && candidate.availableSeats >= entry.quantity
+    );
+    if (!tier) return null;
+
+    queue.dequeue();
+    const booking = bookTickets({
+      eventId: event.id,
+      tierId: tier.id,
+      attendeeName: entry.attendeeName,
+      quantity: entry.quantity,
+    });
+    return { entry: { ...entry }, booking };
+  }
+
   return {
     createEvent,
     addTier,
@@ -414,5 +452,7 @@ export function createStore() {
     joinWaitlist,
     getTierAvailability,
     peekNextWaitlist,
+    listWaitlist,
+    promoteNextWaitlist,
   };
 }

@@ -1,4 +1,4 @@
-import { describe, it, after } from "node:test";
+import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createAppServer } from "../src/server/createAppServer.js";
 
@@ -6,14 +6,15 @@ describe("Build 6: Role-Based Access Control & Idempotency", () => {
   let server;
   let baseUrl;
 
-  after(async () => {
+  afterEach(async () => {
     if (server) {
       await new Promise((resolve) => server.close(resolve));
+      server = null;
     }
   });
 
   it("enforces role permissions and staff event assignment", async () => {
-    server = await createAppServer();
+    server = await createAppServer({ allowRoleHeaders: true });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
 
@@ -37,10 +38,21 @@ describe("Build 6: Role-Based Access Control & Idempotency", () => {
         "x-role": "ORGANIZER",
         "x-actor-id": "org_1",
       },
-      body: JSON.stringify({ title: "Operations Forum", venue: "Yaba, Lagos" }),
+      body: JSON.stringify({
+        title: "Operations Forum",
+        city: "Lagos",
+        venue: "Yaba, Lagos",
+        startsAt: "2030-01-01T10:00:00.000Z",
+      }),
     });
     assert.equal(evRes.status, 201);
     const { event } = await evRes.json();
+
+    const publishRes = await fetch(`${baseUrl}/api/events/${event.id}/publish`, {
+      method: "PATCH",
+      headers: { "x-role": "ORGANIZER", "x-actor-id": "org_1" },
+    });
+    assert.equal(publishRes.status, 200);
 
     const tierRes = await fetch(`${baseUrl}/api/events/${event.id}/tiers`, {
       method: "POST",
@@ -101,10 +113,7 @@ describe("Build 6: Role-Based Access Control & Idempotency", () => {
   });
 
   it("replays identical idempotent booking requests and rejects conflicting payloads with 409", async () => {
-    if (server) {
-      await new Promise((resolve) => server.close(resolve));
-    }
-    server = await createAppServer();
+    server = await createAppServer({ allowRoleHeaders: true });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
 
@@ -115,9 +124,20 @@ describe("Build 6: Role-Based Access Control & Idempotency", () => {
         "x-role": "ORGANIZER",
         "x-actor-id": "org_1",
       },
-      body: JSON.stringify({ title: "Idempotency Event", venue: "Ikeja" }),
+      body: JSON.stringify({
+        title: "Idempotency Event",
+        city: "Lagos",
+        venue: "Ikeja",
+        startsAt: "2030-01-01T10:00:00.000Z",
+      }),
     });
     const { event } = await evRes.json();
+
+    const publishRes = await fetch(`${baseUrl}/api/events/${event.id}/publish`, {
+      method: "PATCH",
+      headers: { "x-role": "ORGANIZER", "x-actor-id": "org_1" },
+    });
+    assert.equal(publishRes.status, 200);
 
     const tierRes = await fetch(`${baseUrl}/api/events/${event.id}/tiers`, {
       method: "POST",

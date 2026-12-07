@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: eventpulse-ng-dsa-2026-group-152
+    runtime: node
+    region: frankfurt
+    plan: free
+    autoDeployTrigger: "off"
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: NODE_ENV
+        value: production
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: DATA_FILE
+        value: /tmp/eventpulse-store.json
+      - key: AUTH_DATA_FILE
+        value: /tmp/eventpulse-auth.json
+      - key: ALLOW_DEMO_ACCOUNTS
+        value: "false"
+      - key: BOOTSTRAP_ADMIN_EMAIL
+        sync: false
+      - key: BOOTSTRAP_ADMIN_PASSWORD
+        sync: false

@@ -38,7 +38,7 @@ describe("Build 2: mergeSort, searchEvents, and filterEvents", () => {
     assert.notEqual(sortedSingle, single);
   });
 
-  it("searches events case-insensitively across title, venue, and description", () => {
+  it("searches events case-insensitively across title, city, venue, and description", () => {
     const events = [
       {
         id: "1",
@@ -49,6 +49,7 @@ describe("Build 2: mergeSort, searchEvents, and filterEvents", () => {
       {
         id: "2",
         title: "Product Design Meetup",
+        city: "Abuja",
         venue: "Victoria Island",
         description: "UI systems",
       },
@@ -65,6 +66,7 @@ describe("Build 2: mergeSort, searchEvents, and filterEvents", () => {
       matches.map((e) => e.id),
       ["1", "3"]
     );
+    assert.deepEqual(searchEvents(events, "abuja").map((event) => event.id), ["2"]);
   });
 
   it("filters by whole-cent price bounds and seat availability", () => {

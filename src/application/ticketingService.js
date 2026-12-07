@@ -14,68 +14,162 @@ import {
 } from "./accessControl.js";
 import { DomainError, ErrorCodes } from "../domain/errors.js";
 
-/* Application service for Build 7: orchestrates FIFO waitlist promotion,
- * booking refunds via the state machine, and whole-cent event summaries. */
+const DEFAULT_HOLD_DURATION_MS = 15 * 60 * 1000;
+
 export function createTicketingService({
   repository = createInMemoryRepository(),
   idempotencyStore = createIdempotencyStore(),
+  holdDurationMs = DEFAULT_HOLD_DURATION_MS,
+  clock = () => Date.now(),
 } = {}) {
+  if (!Number.isInteger(holdDurationMs) || holdDurationMs <= 0) {
+    throw new DomainError(
+      ErrorCodes.VALIDATION,
+      "holdDurationMs must be a positive integer."
+    );
+  }
+
   const scannedTickets = new Set();
-  const bookingRecords = new Map();
   const auditEvents = [];
 
-  function recordAudit(type, actor, details = {}) {
+  function timestamp(value = clock()) {
+    const time = typeof value === "number" ? value : Date.parse(value);
+    if (!Number.isFinite(time)) {
+      throw new DomainError(ErrorCodes.VALIDATION, "Invalid timestamp.");
+    }
+    return new Date(time).toISOString();
+  }
+
+  function recordAudit(action, actor, details = {}) {
     auditEvents.push({
-      type,
-      at: new Date().toISOString(),
-      actorId: actor?.actorId ?? "anonymous",
-      details: { ...details },
+      id: `audit_${auditEvents.length + 1}`,
+      action,
+      type: action === "HOLD_EXPIRED" ? "STALE_HOLDS_EXPIRED" : action,
+      actorId: actor.actorId,
+      role: actor.role,
+      at: timestamp(),
+      ...details,
     });
   }
 
-  function trackBooking(booking) {
-    if (booking?.id) {
-      bookingRecords.set(booking.id, { ...booking });
-    }
-    if (booking?.reference) {
-      bookingRecords.set(booking.reference.toUpperCase(), { ...booking });
-    }
+  function serializeEvent(event) {
+    const tiers = (event.tiers ?? repository.listTiersByEvent(event.id)).map(
+      (tier) => ({
+        ...tier,
+        soldCount: tier.capacity - tier.availableSeats,
+      })
+    );
+    return {
+      ...event,
+      city: event.city ?? "",
+      published: event.published === true,
+      tiers,
+      availableSeats: tiers.reduce((sum, tier) => sum + tier.availableSeats, 0),
+      priceCents:
+        tiers.length > 0
+          ? Math.min(...tiers.map((tier) => tier.priceCents))
+          : 0,
+    };
   }
 
-  function resolveBooking(idOrRef) {
-    const clean = String(idOrRef ?? "").trim();
-    const tracked = bookingRecords.get(clean) ?? bookingRecords.get(clean.toUpperCase());
-    const repoBooking = repository.findBookingByIdOrRef(clean);
-    if (!repoBooking && !tracked) {
-      throw new DomainError(ErrorCodes.NOT_FOUND, `Booking not found: ${clean}`);
-    }
+  function serializeBookingSummary(booking) {
+    const event = repository.findEventById(booking.eventId);
+    const tier = event
+      ? repository
+          .listTiersByEvent(event.id)
+          .find((item) => item.id === booking.tierId)
+      : null;
     return {
-      ...(repoBooking ?? {}),
-      ...(tracked ?? {}),
+      id: booking.id,
+      reference: booking.reference,
+      eventId: booking.eventId,
+      eventTitle: event?.title ?? "Event",
+      tierId: booking.tierId,
+      tierName: tier?.name ?? "Ticket",
+      attendeeName: booking.attendeeName,
+      quantity: booking.quantity,
+      status: booking.status,
+      totalCents: booking.totalCents,
+      refundedCents: booking.refundedCents ?? 0,
+      createdAt: booking.createdAt,
+      expiresAt: booking.expiresAt ?? null,
+      paidAt: booking.paidAt ?? null,
     };
+  }
+
+  async function promoteAvailableWaitlist(eventId, actor, nowMs = clock()) {
+    const promotions = [];
+    while (true) {
+      const result = await repository.promoteNextWaitlist(eventId);
+      if (!result) break;
+      const heldAt = timestamp(nowMs);
+      const booking = await repository.updateBooking(result.booking.id, {
+        status: BookingStatus.HELD,
+        createdAt: result.booking.createdAt ?? heldAt,
+        expiresAt: timestamp(nowMs + holdDurationMs),
+        ownerId: result.booking.ownerId ?? result.entry.attendeeName,
+        refundedCents: result.booking.refundedCents ?? 0,
+      });
+      const promotion = { entry: result.entry, booking };
+      promotions.push(promotion);
+      recordAudit("WAITLIST_PROMOTED", actor, {
+        eventId,
+        bookingId: booking.id,
+        attendeeName: result.entry.attendeeName,
+      });
+    }
+    return promotions;
   }
 
   async function createEvent(
     payload,
-    { actor = { role: Roles.ORGANIZER, actorId: "org_default" }, idempotencyKey = null } = {}
+    {
+      actor = { role: Roles.ORGANIZER, actorId: "org_default" },
+      idempotencyKey = null,
+    } = {}
   ) {
-    authorizeAction(actor, Actions.EVENT_CREATE);
+    const authorizedActor = authorizeAction(actor, Actions.EVENT_CREATE);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new DomainError(ErrorCodes.VALIDATION, "Event details are required.");
+    }
+    const title = typeof payload.title === "string" ? payload.title.trim() : "";
+    const city = typeof payload.city === "string" ? payload.city.trim() : "";
+    const startsAt =
+      typeof payload.startsAt === "string" ? payload.startsAt.trim() : "";
+    if (!title || !city || !startsAt || !Number.isFinite(Date.parse(startsAt))) {
+      throw new DomainError(
+        ErrorCodes.VALIDATION,
+        "title, city, and a valid startsAt date are required."
+      );
+    }
+    if (
+      payload.published !== undefined &&
+      typeof payload.published !== "boolean"
+    ) {
+      throw new DomainError(
+        ErrorCodes.VALIDATION,
+        "published must be a boolean."
+      );
+    }
+    const eventInput = {
+      ...payload,
+      title,
+      city,
+      startsAt: new Date(startsAt).toISOString(),
+      published: payload.published ?? false,
+      organizerId: authorizedActor.actorId,
+    };
     const { value } = await idempotencyStore.execute({
       scope: "POST:/api/events",
       key: idempotencyKey,
       payload,
-      fn: () => {
-        const created = repository.createEvent({
-          ...payload,
-          organizerId: actor.actorId,
-        });
-        return {
-          ...created,
-          organizerId: actor.actorId,
-        };
+      fn: async () => {
+        const created = await repository.createEvent(eventInput);
+        const event = serializeEvent(repository.findEventById(created.id));
+        recordAudit("EVENT_CREATED", authorizedActor, { eventId: event.id });
+        return event;
       },
     });
-    recordAudit("EVENT_CREATED", actor, { eventId: value.id });
     return value;
   }
 
@@ -83,7 +177,7 @@ export function createTicketingService({
     filters = {},
     { actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}
   ) {
-    authorizeAction(actor, Actions.EVENT_READ);
+    const authorizedActor = authorizeAction(actor, Actions.EVENT_READ);
     const {
       query = "",
       venue = null,
@@ -91,8 +185,29 @@ export function createTicketingService({
       minPriceCents = null,
       maxPriceCents = null,
       sortBy = "byTitleAsc",
+      limit = 20,
+      offset = 0,
     } = filters;
-    const allEvents = repository.listEvents();
+    if (!Number.isInteger(limit) || limit <= 0) {
+      throw new DomainError(
+        ErrorCodes.VALIDATION,
+        "limit must be a positive integer."
+      );
+    }
+    if (!Number.isInteger(offset) || offset < 0) {
+      throw new DomainError(
+        ErrorCodes.VALIDATION,
+        "offset must be a non-negative integer."
+      );
+    }
+    let allEvents = repository.listEvents();
+    if (authorizedActor.role === Roles.ORGANIZER) {
+      allEvents = allEvents.filter(
+        (event) => event.organizerId === authorizedActor.actorId
+      );
+    } else if (authorizedActor.role === Roles.ATTENDEE) {
+      allEvents = allEvents.filter((event) => event.published === true);
+    }
     const filtered = filterEvents(allEvents, {
       query,
       venue,
@@ -102,37 +217,86 @@ export function createTicketingService({
     });
     const searched = query ? searchEvents(filtered, query) : filtered;
     const comparator = comparators[sortBy] ?? comparators.byTitleAsc;
-    return mergeSort(searched, comparator);
+    const sorted = mergeSort(searched, comparator);
+    return {
+      events: sorted
+        .slice(offset, offset + limit)
+        .map((event) => serializeEvent(event)),
+      totalCount: sorted.length,
+    };
   }
 
   function getEventById(
     eventId,
     { actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}
   ) {
-    authorizeAction(actor, Actions.EVENT_READ);
-    const ev = repository.findEventById(eventId);
-    if (!ev) {
+    const authorizedActor = authorizeAction(actor, Actions.EVENT_READ);
+    const event = repository.findEventById(eventId);
+    if (!event) {
       throw new DomainError(ErrorCodes.NOT_FOUND, `Event not found: ${eventId}`);
     }
-    return ev;
+    if (
+      authorizedActor.role === Roles.ATTENDEE &&
+      event.published !== true
+    ) {
+      throw new DomainError(ErrorCodes.NOT_FOUND, `Event not found: ${eventId}`);
+    }
+    if (
+      authorizedActor.role === Roles.ORGANIZER &&
+      event.organizerId !== authorizedActor.actorId
+    ) {
+      throw new DomainError(
+        ErrorCodes.FORBIDDEN,
+        `Organizer ${authorizedActor.actorId} does not own event ${event.id}.`
+      );
+    }
+    return serializeEvent(event);
   }
 
   async function addTier(
     payload,
-    { actor = { role: Roles.ORGANIZER, actorId: "org_default" }, idempotencyKey = null } = {}
+    {
+      actor = { role: Roles.ORGANIZER, actorId: "org_default" },
+      idempotencyKey = null,
+    } = {}
   ) {
-    authorizeAction(actor, Actions.TIER_CREATE);
+    const event = repository.findEventById(payload.eventId);
+    if (!event) {
+      throw new DomainError(
+        ErrorCodes.NOT_FOUND,
+        `Event not found: ${payload.eventId}`
+      );
+    }
+    const authorizedActor = authorizeAction(actor, Actions.TIER_CREATE, { event });
     const { value } = await idempotencyStore.execute({
       scope: `POST:/api/events/${payload.eventId}/tiers`,
       key: idempotencyKey,
       payload,
-      fn: () => repository.addTier(payload),
-    });
-    recordAudit("TIER_CREATED", actor, {
-      tierId: value.id,
-      eventId: value.eventId,
+      fn: async () => {
+        const createdTier = await repository.addTier(payload);
+        const tier = {
+          ...createdTier,
+          soldCount: createdTier.capacity - createdTier.availableSeats,
+        };
+        recordAudit("TIER_CREATED", authorizedActor, {
+          eventId: payload.eventId,
+          tierId: tier.id,
+        });
+        return tier;
+      },
     });
     return value;
+  }
+
+  async function addTicketTier(eventId, payload, options = {}) {
+    const actor =
+      options.actor ?? { role: Roles.ORGANIZER, actorId: "org_default" };
+    const tier = await addTier(
+      { ...payload, eventId },
+      { ...options, actor }
+    );
+    const event = getEventById(eventId, { actor });
+    return { event, tier };
   }
 
   async function updateTier(
@@ -140,27 +304,73 @@ export function createTicketingService({
     updates,
     { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}
   ) {
-    authorizeAction(actor, Actions.TIER_UPDATE);
-    const updated = repository.updateTier(tierId, updates);
-    recordAudit("TIER_UPDATED", actor, {
-      tierId: updated.id,
-      changedFields: Object.keys(updates),
+    const current = repository.findTierById(tierId);
+    if (!current) {
+      throw new DomainError(
+        ErrorCodes.NOT_FOUND,
+        `Ticket tier not found: ${tierId}`
+      );
+    }
+    const event = repository.findEventById(current.eventId);
+    const authorizedActor = authorizeAction(actor, Actions.TIER_UPDATE, {
+      event,
     });
-    return updated;
+    const updated = await repository.updateTier(tierId, updates);
+    recordAudit("TIER_UPDATED", authorizedActor, {
+      eventId: event.id,
+      tierId: updated.id,
+      changedFields: Object.keys(updates ?? {}),
+    });
+    return {
+      ...updated,
+      soldCount: updated.capacity - updated.availableSeats,
+    };
+  }
+
+  async function setEventPublished(eventId, published, actor) {
+    const existing = repository.findEventById(eventId);
+    if (!existing) {
+      throw new DomainError(ErrorCodes.NOT_FOUND, `Event not found: ${eventId}`);
+    }
+    const authorizedActor = authorizeAction(actor, Actions.EVENT_PUBLISH, {
+      event: existing,
+    });
+    await repository.updateEvent(eventId, { published });
+    const event = getEventById(eventId, { actor: authorizedActor });
+    recordAudit(
+      published ? "EVENT_PUBLISHED" : "EVENT_UNPUBLISHED",
+      authorizedActor,
+      { eventId }
+    );
+    return event;
+  }
+
+  function publishEvent(eventId, { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}) {
+    return setEventPublished(eventId, true, actor);
+  }
+
+  function unpublishEvent(eventId, { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}) {
+    return setEventPublished(eventId, false, actor);
   }
 
   function getTiersForEvent(
     eventId,
     { actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}
   ) {
-    authorizeAction(actor, Actions.EVENT_READ);
-    return repository.listTiersByEvent(eventId);
+    getEventById(eventId, { actor });
+    return repository.listTiersByEvent(eventId).map((tier) => ({
+      ...tier,
+      soldCount: tier.capacity - tier.availableSeats,
+    }));
   }
 
   async function createBooking(
     payload,
     {
-      actor = { role: Roles.ATTENDEE, actorId: payload?.attendeeName ?? "attendee" },
+      actor = {
+        role: Roles.ATTENDEE,
+        actorId: payload?.attendeeName ?? "attendee",
+      },
       idempotencyKey = null,
     } = {}
   ) {
@@ -169,22 +379,23 @@ export function createTicketingService({
       scope: "POST:/api/bookings",
       key: idempotencyKey,
       payload,
-      fn: () => {
-        const booked = repository.bookTickets(payload);
-        const enriched = {
-          ...booked,
+      fn: async () => {
+        getEventById(payload.eventId, { actor });
+        const created = await repository.bookTickets(payload);
+        const createdAt = timestamp();
+        const booking = await repository.updateBooking(created.id, {
           status: BookingStatus.HELD,
-          seatAllocationActive: true,
           ownerId: actor.actorId,
-        };
-        repository.updateBooking(enriched);
-        trackBooking(enriched);
-        recordAudit("BOOKING_HELD", actor, {
-          bookingId: enriched.id,
-          eventId: enriched.eventId,
-          quantity: enriched.quantity,
+          createdAt,
+          expiresAt: timestamp(Date.parse(createdAt) + holdDurationMs),
+          refundedCents: 0,
         });
-        return enriched;
+        recordAudit("BOOKING_HELD", actor, {
+          eventId: booking.eventId,
+          bookingId: booking.id,
+          totalCents: booking.totalCents,
+        });
+        return booking;
       },
     });
     return value;
@@ -194,34 +405,89 @@ export function createTicketingService({
     idOrRef,
     { actor = { role: Roles.ATTENDEE, actorId: "anonymous" } } = {}
   ) {
-    const found = resolveBooking(idOrRef);
-    authorizeAction(actor, Actions.BOOKING_READ, { booking: found });
-    return found;
+    const booking = repository.findBookingByIdOrRef(idOrRef);
+    if (!booking) {
+      throw new DomainError(
+        ErrorCodes.NOT_FOUND,
+        `Booking not found: ${idOrRef}`
+      );
+    }
+    authorizeAction(actor, Actions.BOOKING_READ, { booking });
+    return booking;
+  }
+
+  function getOwnBookings({ actor = { role: Roles.ATTENDEE, actorId: "anonymous" } } = {}) {
+    const authorizedActor = authorizeAction(actor, Actions.BOOKING_LIST_OWN);
+    if (authorizedActor.role !== Roles.ATTENDEE) {
+      throw new DomainError(
+        ErrorCodes.FORBIDDEN,
+        "Only Attendees can view their own ticket list."
+      );
+    }
+    return repository
+      .listBookings()
+      .filter((booking) => booking.ownerId === authorizedActor.actorId)
+      .map(serializeBookingSummary);
+  }
+
+  function getBookingsForEvent(
+    eventId,
+    { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}
+  ) {
+    const event = repository.findEventById(eventId);
+    if (!event) {
+      throw new DomainError(ErrorCodes.NOT_FOUND, `Event not found: ${eventId}`);
+    }
+    authorizeAction(actor, Actions.BOOKING_LIST_EVENT, { event });
+    return repository
+      .listBookings()
+      .filter((booking) => booking.eventId === eventId)
+      .map(serializeBookingSummary);
   }
 
   async function markBookingPaid(
     idOrRef,
     payload = {},
-    { actor = { role: Roles.ATTENDEE, actorId: "attendee" }, idempotencyKey = null } = {}
+    {
+      actor = { role: Roles.ATTENDEE, actorId: "attendee" },
+      idempotencyKey = null,
+    } = {}
   ) {
-    authorizeAction(actor, Actions.BOOKING_PAY);
     const { value } = await idempotencyStore.execute({
       scope: `POST:/api/bookings/${idOrRef}/pay`,
       key: idempotencyKey,
       payload,
-      fn: () => {
-        const existing = resolveBooking(idOrRef);
-        const normalized =
+      fn: async () => {
+        const existing = repository.findBookingByIdOrRef(idOrRef);
+        if (!existing) {
+          throw new DomainError(
+            ErrorCodes.NOT_FOUND,
+            `Booking not found: ${idOrRef}`
+          );
+        }
+        authorizeAction(actor, Actions.BOOKING_PAY, { booking: existing });
+        const current =
           existing.status === "CONFIRMED"
             ? { ...existing, status: BookingStatus.HELD }
             : existing;
-        const paid = transitionBooking(normalized, BookingStatus.PAID, {
-          at: payload?.at ?? new Date().toISOString(),
+        if (
+          current.expiresAt &&
+          Date.parse(current.expiresAt) <= clock()
+        ) {
+          throw new DomainError(
+            ErrorCodes.INVALID_TRANSITION,
+            `Booking ${current.reference} hold has expired.`
+          );
+        }
+        const paid = transitionBooking(current, BookingStatus.PAID, {
+          at: timestamp(payload?.at),
         });
-        repository.updateBooking(paid);
-        trackBooking(paid);
-        recordAudit("BOOKING_PAID", actor, { bookingId: paid.id });
-        return paid;
+        const booking = await repository.updateBooking(current.id, paid);
+        recordAudit("BOOKING_PAID", actor, {
+          bookingId: booking.id,
+          totalCents: booking.totalCents,
+        });
+        return booking;
       },
     });
     return value;
@@ -229,57 +495,94 @@ export function createTicketingService({
 
   async function cancelBooking(
     idOrRef,
-    { actor = { role: Roles.ATTENDEE, actorId: "attendee" }, idempotencyKey = null } = {}
+    {
+      actor = { role: Roles.ATTENDEE, actorId: "attendee" },
+      idempotencyKey = null,
+      reason = null,
+    } = {}
   ) {
-    authorizeAction(actor, Actions.BOOKING_CANCEL);
     const { value } = await idempotencyStore.execute({
       scope: `POST:/api/bookings/${idOrRef}/cancel`,
       key: idempotencyKey,
-      payload: { idOrRef },
-      fn: () => {
-        const res = repository.cancelBooking(idOrRef);
-        trackBooking(res.booking);
-        recordAudit("BOOKING_CANCELLED", actor, {
-          bookingId: res.booking.id,
-          releasedSeats: res.releasedSeats,
-        });
-        return res;
-      },
-    });
-    return value;
-  }
-
-  async function refundBooking(
-    idOrRef,
-    payload = {},
-    { actor = { role: Roles.ORGANIZER, actorId: "org_default" }, idempotencyKey = null } = {}
-  ) {
-    authorizeAction(actor, Actions.BOOKING_CANCEL);
-    const { value } = await idempotencyStore.execute({
-      scope: `POST:/api/bookings/${idOrRef}/refund`,
-      key: idempotencyKey,
-      payload,
-      fn: () => {
-        const existing = resolveBooking(idOrRef);
-        const eligibleState =
-          existing.status === "CONFIRMED" ? BookingStatus.PAID : existing.status;
-        const refunded = transitionBooking(
-          { ...existing, status: eligibleState },
-          BookingStatus.REFUNDED,
-          {
-            at: payload?.at ?? new Date().toISOString(),
-            reason: payload?.reason ?? "Refund issued",
-          }
+      payload: { idOrRef, reason },
+      fn: async () => {
+        const existing = repository.findBookingByIdOrRef(idOrRef);
+        if (!existing) {
+          throw new DomainError(
+            ErrorCodes.NOT_FOUND,
+            `Booking not found: ${idOrRef}`
+          );
+        }
+        authorizeAction(actor, Actions.BOOKING_CANCEL, { booking: existing });
+        const event = repository.findEventById(existing.eventId);
+        if (!event) {
+          throw new DomainError(
+            ErrorCodes.NOT_FOUND,
+            `Event not found: ${existing.eventId}`
+          );
+        }
+        const eventStartsAt = Date.parse(event.startsAt);
+        if (!Number.isFinite(eventStartsAt)) {
+          throw new DomainError(
+            ErrorCodes.VALIDATION,
+            "The event has an invalid start date."
+          );
+        }
+        const eventStartDate = new Date(eventStartsAt);
+        const eventDayStart = Date.UTC(
+          eventStartDate.getUTCFullYear(),
+          eventStartDate.getUTCMonth(),
+          eventStartDate.getUTCDate()
         );
-        repository.updateBooking(refunded);
-        trackBooking(refunded);
-        recordAudit("BOOKING_REFUNDED", actor, {
-          bookingId: refunded.id,
-          refundCents: refunded.totalCents,
+        const cancellationTime = clock();
+        if (cancellationTime >= eventDayStart) {
+          throw new DomainError(
+            ErrorCodes.INVALID_TRANSITION,
+            "Bookings can only be cancelled before the event date."
+          );
+        }
+        const current =
+          existing.status === "CONFIRMED"
+            ? { ...existing, status: BookingStatus.HELD }
+            : existing;
+        const cancelledAt = timestamp(cancellationTime);
+        const cancelled = transitionBooking(
+          current,
+          BookingStatus.CANCELLED,
+          { at: cancelledAt, reason }
+        );
+        const released = await repository.cancelBooking(current.id);
+        let booking = await repository.updateBooking(current.id, cancelled);
+        recordAudit("BOOKING_CANCELLED", actor, {
+          eventId: booking.eventId,
+          bookingId: booking.id,
+          releasedSeats: released.releasedSeats,
         });
+        let refundCents = 0;
+        if (existing.paidAt) {
+          const alreadyRefunded = existing.refundedCents ?? 0;
+          refundCents = existing.totalCents - alreadyRefunded;
+          const refunded = transitionBooking(booking, BookingStatus.REFUNDED, {
+            at: cancelledAt,
+          });
+          booking = await repository.updateBooking(current.id, {
+            ...refunded,
+            refundedCents: alreadyRefunded + refundCents,
+          });
+          recordAudit("BOOKING_REFUNDED", actor, {
+            bookingId: booking.id,
+            amountCents: refundCents,
+          });
+        }
+        const promotions = await promoteAvailableWaitlist(
+          booking.eventId,
+          actor
+        );
         return {
-          booking: refunded,
-          refundCents: Number(refunded.totalCents ?? 0),
+          ...released,
+          booking,
+          refundCents,
+          promotions,
         };
       },
     });
@@ -289,7 +592,10 @@ export function createTicketingService({
   async function joinWaitlist(
     payload,
     {
-      actor = { role: Roles.ATTENDEE, actorId: payload?.attendeeName ?? "attendee" },
+      actor = {
+        role: Roles.ATTENDEE,
+        actorId: payload?.attendeeName ?? "attendee",
+      },
       idempotencyKey = null,
     } = {}
   ) {
@@ -298,13 +604,248 @@ export function createTicketingService({
       scope: `POST:/api/events/${payload.eventId}/waitlist`,
       key: idempotencyKey,
       payload,
-      fn: () => repository.joinWaitlist(payload),
-    });
-    recordAudit("WAITLIST_JOINED", actor, {
-      eventId: payload.eventId,
-      entryId: value.entry.id,
+      fn: async () => {
+        getEventById(payload.eventId, { actor });
+        const result = await repository.joinWaitlist(payload);
+        recordAudit("WAITLIST_JOINED", actor, {
+          eventId: payload.eventId,
+          waitlistEntryId: result.entry.id,
+        });
+        return result;
+      },
     });
     return value;
+  }
+
+  async function expireHolds(
+    { at = clock(), olderThanMs = null } = {},
+    { actor = { role: Roles.OPERATOR, actorId: "operator" } } = {}
+  ) {
+    authorizeAction(actor, Actions.HOLD_SWEEP);
+    const atMs = typeof at === "number" ? at : Date.parse(at);
+    if (!Number.isFinite(atMs)) {
+      throw new DomainError(ErrorCodes.VALIDATION, "Invalid expiration time.");
+    }
+    if (
+      olderThanMs !== null &&
+      (!Number.isInteger(olderThanMs) || olderThanMs < 0)
+    ) {
+      throw new DomainError(
+        ErrorCodes.VALIDATION,
+        "olderThanMs must be a non-negative integer."
+      );
+    }
+    const sweptAt = timestamp(atMs);
+    const expired = [];
+    for (const booking of repository.listBookings()) {
+      if (
+        booking.status !== BookingStatus.HELD ||
+        (olderThanMs === null
+          ? !booking.expiresAt || Date.parse(booking.expiresAt) > atMs
+          : !booking.createdAt ||
+            Date.parse(booking.createdAt) > atMs - olderThanMs)
+      ) {
+        continue;
+      }
+      const updated = transitionBooking(booking, BookingStatus.EXPIRED, {
+        at: sweptAt,
+      });
+      await repository.cancelBooking(booking.id);
+      const expiredBooking = await repository.updateBooking(booking.id, updated);
+      expired.push(expiredBooking);
+      recordAudit("HOLD_EXPIRED", actor, {
+        eventId: booking.eventId,
+        bookingId: booking.id,
+        releasedSeats: booking.quantity,
+      });
+      await promoteAvailableWaitlist(booking.eventId, actor, atMs);
+    }
+    const releasedSeats = expired.reduce(
+      (total, booking) => total + booking.quantity,
+      0
+    );
+    return {
+      expired,
+      bookings: expired,
+      count: expired.length,
+      expiredCount: expired.length,
+      releasedSeats,
+      sweptAt,
+    };
+  }
+
+  async function refundBooking(
+    idOrRef,
+    { amountCents } = {},
+    {
+      actor = { role: Roles.ORGANIZER, actorId: "org_default" },
+      idempotencyKey = null,
+    } = {}
+  ) {
+    const { value } = await idempotencyStore.execute({
+      scope: `POST:/api/bookings/${idOrRef}/refund`,
+      key: idempotencyKey,
+      payload: { amountCents: amountCents ?? null },
+      fn: async () => {
+        const existing = repository.findBookingByIdOrRef(idOrRef);
+        if (!existing) {
+          throw new DomainError(
+            ErrorCodes.NOT_FOUND,
+            `Booking not found: ${idOrRef}`
+          );
+        }
+        authorizeAction(actor, Actions.BOOKING_REFUND, { booking: existing });
+        if (!existing.paidAt) {
+          throw new DomainError(
+            ErrorCodes.INVALID_TRANSITION,
+            "Only paid bookings can be refunded."
+          );
+        }
+        const alreadyRefunded = existing.refundedCents ?? 0;
+        const remaining = existing.totalCents - alreadyRefunded;
+        const refundCents = amountCents ?? remaining;
+        if (
+          !Number.isInteger(refundCents) ||
+          refundCents <= 0 ||
+          refundCents > remaining
+        ) {
+          throw new DomainError(
+            ErrorCodes.VALIDATION,
+            "amountCents must be a positive whole-cent amount no greater than the remaining refundable balance."
+          );
+        }
+        const refundedCents = alreadyRefunded + refundCents;
+        const refundedAt = timestamp();
+        const refunded =
+          refundedCents === existing.totalCents
+            ? transitionBooking(existing, BookingStatus.REFUNDED, {
+                at: refundedAt,
+              })
+            : {
+                ...existing,
+                lastRefundAt: refundedAt,
+              };
+        const booking = await repository.updateBooking(existing.id, {
+          ...refunded,
+          refundedCents,
+        });
+        recordAudit("BOOKING_REFUNDED", actor, {
+          bookingId: booking.id,
+          amountCents: refundCents,
+        });
+        return { booking, refundCents };
+      },
+    });
+    return value;
+  }
+
+  function getRevenueSummary(
+    { actor = { role: Roles.OPERATOR, actorId: "operator" } } = {}
+  ) {
+    authorizeAction(actor, Actions.REVENUE_READ);
+    const bookings = repository.listBookings();
+    const grossCents = bookings.reduce((sum, booking) => {
+      const captured =
+        booking.paidAt ||
+        [BookingStatus.PAID, BookingStatus.REFUNDED].includes(booking.status);
+      return sum + (captured ? booking.totalCents : 0);
+    }, 0);
+    const refundedCents = bookings.reduce(
+      (sum, booking) =>
+        sum +
+        (booking.refundedCents ??
+          (booking.status === BookingStatus.REFUNDED
+            ? booking.totalCents
+            : 0)),
+      0
+    );
+    return {
+      grossCents,
+      refundedCents,
+      netCents: grossCents - refundedCents,
+    };
+  }
+
+  function getEventSummary(
+    eventId,
+    { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}
+  ) {
+    const event = repository.findEventById(eventId);
+    if (!event) {
+      throw new DomainError(ErrorCodes.NOT_FOUND, `Event not found: ${eventId}`);
+    }
+    authorizeAction(actor, Actions.BOOKING_LIST_EVENT, { event });
+
+    const tiers = repository.listTiersByEvent(eventId);
+    const bookings = repository
+      .listBookings()
+      .filter((booking) => booking.eventId === eventId);
+    const grossCents = bookings.reduce(
+      (total, booking) =>
+        total +
+        (booking.paidAt ||
+        [BookingStatus.PAID, BookingStatus.REFUNDED].includes(booking.status)
+          ? booking.totalCents
+          : 0),
+      0
+    );
+    const refundedCents = bookings.reduce(
+      (total, booking) =>
+        total +
+        (booking.refundedCents ??
+          (booking.status === BookingStatus.REFUNDED
+            ? booking.totalCents
+            : 0)),
+      0
+    );
+    const totalCapacity = tiers.reduce(
+      (total, tier) => total + tier.capacity,
+      0
+    );
+    const availableSeats = tiers.reduce(
+      (total, tier) => total + tier.availableSeats,
+      0
+    );
+
+    return {
+      eventId: event.id,
+      title: event.title,
+      tierCount: tiers.length,
+      totalCapacity,
+      availableSeats,
+      heldOrBookedSeats: Math.max(0, totalCapacity - availableSeats),
+      bookingCount: bookings.length,
+      grossCents,
+      refundedCents,
+      netCents: grossCents - refundedCents,
+      nextInWaitlist: repository.peekNextWaitlist(eventId),
+    };
+  }
+
+  function getAuditEvents(
+    { actor = { role: Roles.OPERATOR, actorId: "operator" } } = {}
+  ) {
+    authorizeAction(actor, Actions.OPERATIONS_READ);
+    return auditEvents.map((event) => ({ ...event }));
+  }
+
+  async function flushPersistence(
+    { actor = { role: Roles.OPERATOR, actorId: "operator" } } = {}
+  ) {
+    authorizeAction(actor, Actions.PERSISTENCE_FLUSH);
+    if (typeof repository.flush === "function") {
+      await repository.flush();
+    }
+    recordAudit("PERSISTENCE_FLUSHED", actor);
+    return { flushed: true };
+  }
+
+  function getWaitlist(
+    eventId,
+    { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}
+  ) {
+    authorizeAction(actor, Actions.EVENT_READ);
+    return repository.listWaitlist(eventId);
   }
 
   function getNextWaitlist(
@@ -317,55 +858,47 @@ export function createTicketingService({
 
   async function promoteNextWaitlist(
     eventId,
-    { tierId = null, actor = { role: Roles.ORGANIZER, actorId: "org_default" }, idempotencyKey = null } = {}
+    {
+      actor = { role: Roles.ORGANIZER, actorId: "org_default" },
+      idempotencyKey = null,
+    } = {}
   ) {
-    authorizeAction(actor, Actions.BOOKING_CREATE);
+    const event = repository.findEventById(eventId);
+    if (!event) {
+      throw new DomainError(ErrorCodes.NOT_FOUND, `Event not found: ${eventId}`);
+    }
+    const authorizedActor = authorizeAction(actor, Actions.WAITLIST_PROMOTE, {
+      event,
+    });
     const { value } = await idempotencyStore.execute({
       scope: `POST:/api/events/${eventId}/waitlist/promote`,
       key: idempotencyKey,
-      payload: { eventId, tierId },
-      fn: () => {
-        const nextEntry = repository.peekNextWaitlist(eventId);
-        if (!nextEntry) {
+      payload: { eventId },
+      fn: async () => {
+        const result = await repository.promoteNextWaitlist(eventId);
+        if (!result) {
           throw new DomainError(
             ErrorCodes.NOT_FOUND,
             `No waitlisted attendees for event ${eventId}.`
           );
         }
-
-        const tiers = repository.listTiersByEvent(eventId);
-        const targetTierId = tierId ?? nextEntry.tierId ?? tiers[0]?.id ?? null;
-        if (!targetTierId) {
-          throw new DomainError(
-            ErrorCodes.VALIDATION,
-            `No ticket tier available to promote waitlist entry for event ${eventId}.`
-          );
-        }
-
-        const booking = repository.bookTickets({
-          eventId,
-          tierId: targetTierId,
-          attendeeName: nextEntry.attendeeName,
-          quantity: nextEntry.quantity,
-        });
-        const enrichedBooking = {
-          ...booking,
+        const createdAt = timestamp();
+        const booking = await repository.updateBooking(result.booking.id, {
           status: BookingStatus.HELD,
-          seatAllocationActive: true,
-          ownerId: nextEntry.attendeeName,
+          ownerId: result.entry.attendeeName,
+          createdAt,
+          expiresAt: timestamp(Date.parse(createdAt) + holdDurationMs),
+          refundedCents: 0,
           promotedFromWaitlist: true,
-        };
-        repository.updateBooking(enrichedBooking);
-        trackBooking(enrichedBooking);
-        recordAudit("WAITLIST_PROMOTED", actor, {
-          eventId,
-          bookingId: enrichedBooking.id,
-          entryId: nextEntry.id,
         });
-
+        recordAudit("WAITLIST_PROMOTED", authorizedActor, {
+          eventId,
+          bookingId: booking.id,
+          entryId: result.entry.id,
+        });
         return {
-          promotedEntry: nextEntry,
-          booking: enrichedBooking,
+          promotedEntry: result.entry,
+          booking,
           nextInWaitlist: repository.peekNextWaitlist(eventId),
         };
       },
@@ -373,120 +906,27 @@ export function createTicketingService({
     return value;
   }
 
-  function getEventSummary(
-    eventId,
-    { actor = { role: Roles.ORGANIZER, actorId: "org_default" } } = {}
-  ) {
-    const ev = getEventById(eventId, { actor });
-    authorizeAction(actor, Actions.BOOKING_LIST_EVENT, { event: ev });
-
-    const tiers = repository.listTiersByEvent(eventId);
-    const totalCapacity = tiers.reduce((sum, t) => sum + Number(t.capacity ?? 0), 0);
-    const availableSeats = tiers.reduce(
-      (sum, t) => sum + Number(t.availableSeats ?? 0),
-      0
-    );
-    const heldOrBookedSeats = Math.max(0, totalCapacity - availableSeats);
-
-    const uniqueBookings = new Map();
-    for (const item of bookingRecords.values()) {
-      if (item.eventId === eventId && item.id) {
-        uniqueBookings.set(item.id, item);
-      }
-    }
-
-    let grossCents = 0;
-    let refundedCents = 0;
-    for (const b of uniqueBookings.values()) {
-      const amount = Number(b.totalCents ?? 0);
-      if (b.status === BookingStatus.REFUNDED) {
-        refundedCents += amount;
-      } else if (b.status !== "CANCELLED") {
-        grossCents += amount;
-      }
-    }
-
-    return {
-      eventId: ev.id,
-      title: ev.title,
-      tierCount: tiers.length,
-      totalCapacity,
-      availableSeats,
-      heldOrBookedSeats,
-      bookingCount: uniqueBookings.size,
-      grossCents,
-      refundedCents,
-      netCents: grossCents - refundedCents,
-      nextInWaitlist: repository.peekNextWaitlist(eventId),
-    };
-  }
-
-  function expireStaleHolds({
-    olderThanMs = 900000,
-    now = Date.now(),
-    actor = { role: Roles.ORGANIZER, actorId: "org_default" },
-  } = {}) {
-    authorizeAction(actor, Actions.HOLD_EXPIRE);
-    if (!Number.isSafeInteger(olderThanMs) || olderThanMs < 0) {
+  function scanTicketAtDoor(idOrRef, { actor }) {
+    const booking = repository.findBookingByIdOrRef(idOrRef);
+    if (!booking) {
       throw new DomainError(
-        ErrorCodes.VALIDATION,
-        "olderThanMs must be a non-negative integer."
+        ErrorCodes.NOT_FOUND,
+        `Booking not found: ${idOrRef}`
       );
     }
-    const nowMs = now instanceof Date ? now.getTime() : now;
-    if (!Number.isFinite(nowMs)) {
-      throw new DomainError(ErrorCodes.VALIDATION, "now must be a valid timestamp.");
-    }
-
-    const cutoff = nowMs - olderThanMs;
-    const expiredBookings = [];
-    let releasedSeats = 0;
-    for (const booking of repository.listBookings()) {
-      if (
-        booking.status !== BookingStatus.HELD ||
-        !Number.isFinite(Date.parse(booking.createdAt)) ||
-        Date.parse(booking.createdAt) >= cutoff
-      ) {
-        continue;
-      }
-
-      const expired = transitionBooking(booking, BookingStatus.EXPIRED, {
-        at: new Date(nowMs).toISOString(),
-      });
-      const result = repository.updateBooking(expired, { releaseSeats: true });
-      releasedSeats += result.releasedSeats;
-      trackBooking(result.booking);
-      expiredBookings.push(result.booking);
-    }
-
-    recordAudit("STALE_HOLDS_EXPIRED", actor, {
-      olderThanMs,
-      expiredCount: expiredBookings.length,
-      releasedSeats,
-    });
-    return {
-      expiredCount: expiredBookings.length,
-      releasedSeats,
-      bookings: expiredBookings,
-    };
-  }
-
-  function getAuditLog({ actor = { role: Roles.ATTENDEE, actorId: "guest" } } = {}) {
-    authorizeAction(actor, Actions.AUDIT_READ);
-    return auditEvents.map((event) => structuredClone(event)).reverse();
-  }
-
-  function scanTicketAtDoor(idOrRef, { actor }) {
-    const booking = resolveBooking(idOrRef);
     authorizeAction(actor, Actions.TICKET_SCAN, {
       eventId: booking.eventId,
       booking,
     });
 
-    if (booking.status === "CANCELLED" || booking.status === BookingStatus.REFUNDED) {
+    if (
+      booking.status === BookingStatus.CANCELLED ||
+      booking.status === BookingStatus.EXPIRED ||
+      booking.status === BookingStatus.REFUNDED
+    ) {
       throw new DomainError(
         ErrorCodes.CONFLICT,
-        `Booking ${booking.reference} (${booking.status}) cannot be scanned.`
+        `Booking ${booking.reference} is not valid for scanning.`
       );
     }
 
@@ -498,6 +938,11 @@ export function createTicketingService({
     }
 
     scannedTickets.add(booking.reference);
+    recordAudit("TICKET_SCANNED", actor, {
+      eventId: booking.eventId,
+      bookingId: booking.id,
+      reference: booking.reference,
+    });
     return {
       scanned: true,
       reference: booking.reference,
@@ -513,19 +958,27 @@ export function createTicketingService({
     getEvents,
     getEventById,
     addTier,
+    addTicketTier,
     updateTier,
+    publishEvent,
+    unpublishEvent,
     getTiersForEvent,
     createBooking,
     getBooking,
+    getOwnBookings,
+    getBookingsForEvent,
     markBookingPaid,
     cancelBooking,
-    refundBooking,
     joinWaitlist,
-    getNextWaitlist,
     promoteNextWaitlist,
+    expireHolds,
+    refundBooking,
+    getRevenueSummary,
     getEventSummary,
-    expireStaleHolds,
-    getAuditLog,
+    getAuditEvents,
+    flushPersistence,
+    getWaitlist,
+    getNextWaitlist,
     scanTicketAtDoor,
   };
 }

@@ -5,21 +5,41 @@ import {
   mergeSort,
 } from "../../domain/searchSort.js";
 
-function formatCents(cents) {
-  return `$${(cents / 100).toFixed(2)}`;
+const fieldClass =
+  "w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm text-slate-900 focus:border-emerald-700 focus:outline-none focus:ring-4 focus:ring-emerald-700/10";
+
+function formatNaira(cents) {
+  if (cents === 0) return "Free";
+  return new Intl.NumberFormat("en-NG", {
+    style: "currency",
+    currency: "NGN",
+    maximumFractionDigits: 2,
+  }).format(cents / 100);
+}
+
+function formatDate(startsAt) {
+  const date = new Date(startsAt);
+  return Number.isNaN(date.getTime())
+    ? "Date to be announced"
+    : new Intl.DateTimeFormat("en-NG", {
+        dateStyle: "medium",
+        timeStyle: "short",
+      }).format(date);
 }
 
 export default function EventDiscoveryPanel({ events = [], onSelectEvent }) {
   const [query, setQuery] = useState("");
   const [availableOnly, setAvailableOnly] = useState(false);
-  const [maxPriceCentsInput, setMaxPriceCentsInput] = useState("");
+  const [maxPriceNaira, setMaxPriceNaira] = useState("");
   const [sortKey, setSortKey] = useState("byTitleAsc");
 
   const visibleEvents = useMemo(() => {
-    const trimmed = maxPriceCentsInput.trim();
-    const parsedCents = trimmed === "" ? null : Number(trimmed);
+    const naira = maxPriceNaira.trim();
+    const parsedCents = naira === "" ? null : Math.round(Number(naira) * 100);
     const validMaxCents =
-      parsedCents !== null && Number.isInteger(parsedCents) && parsedCents >= 0
+      parsedCents !== null &&
+      Number.isSafeInteger(parsedCents) &&
+      parsedCents >= 0
         ? parsedCents
         : null;
 
@@ -31,104 +51,140 @@ export default function EventDiscoveryPanel({ events = [], onSelectEvent }) {
 
     const comparator = comparators[sortKey] ?? comparators.byTitleAsc;
     return mergeSort(filtered, comparator);
-  }, [events, query, availableOnly, maxPriceCentsInput, sortKey]);
+  }, [events, query, availableOnly, maxPriceNaira, sortKey]);
 
   return (
-    <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
-        <div>
-          <span className="inline-block rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
-            Build 2 · Search &amp; Merge Sort
+    <section className="space-y-7">
+      <div className="rounded-3xl bg-slate-950 px-6 py-8 text-white sm:px-9 sm:py-10">
+        <p className="text-sm font-semibold text-emerald-300">
+          Make room for a good time
+        </p>
+        <div className="mt-2 flex flex-wrap items-end justify-between gap-5">
+          <div>
+            <h1 className="text-3xl font-black tracking-tight sm:text-4xl">
+              Find your next event
+            </h1>
+            <p className="mt-2 max-w-xl text-sm leading-6 text-slate-300">
+              Search experiences, compare ticket prices and pick the one you
+              can&apos;t wait to attend.
+            </p>
+          </div>
+          <span className="rounded-full bg-white/10 px-4 py-2 text-sm font-medium text-slate-100">
+            {visibleEvents.length}{" "}
+            {visibleEvents.length === 1 ? "event" : "events"}
           </span>
-          <h2 className="mt-1.5 text-lg font-semibold text-slate-900">
-            Discover &amp; Sort Events
-          </h2>
         </div>
-        <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700">
-          {visibleEvents.length}{" "}
-          {visibleEvents.length === 1 ? "event" : "events"}
-        </span>
       </div>
 
-      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-2 lg:grid-cols-4">
         <input
           type="search"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search title, venue, topic..."
-          aria-label="Search events"
-          className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="Search events or city"
+          aria-label="Search events or city"
+          className={fieldClass}
         />
-
         <input
           type="number"
           min="0"
-          step="1"
-          value={maxPriceCentsInput}
-          onChange={(e) => setMaxPriceCentsInput(e.target.value)}
-          placeholder="Max price (whole cents)"
-          aria-label="Maximum price in whole cents"
-          className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+          step="0.01"
+          value={maxPriceNaira}
+          onChange={(event) => setMaxPriceNaira(event.target.value)}
+          placeholder="Maximum price (₦)"
+          aria-label="Maximum ticket price in Naira"
+          className={fieldClass}
         />
-
         <select
           value={sortKey}
-          onChange={(e) => setSortKey(e.target.value)}
+          onChange={(event) => setSortKey(event.target.value)}
           aria-label="Sort events"
-          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+          className={fieldClass}
         >
-          <option value="byTitleAsc">Title (A → Z)</option>
-          <option value="byTitleDesc">Title (Z → A)</option>
-          <option value="byPriceCentsAsc">Price (Low → High)</option>
-          <option value="byPriceCentsDesc">Price (High → Low)</option>
-          <option value="byAvailableSeatsDesc">Most Seats Available</option>
+          <option value="byTitleAsc">Name: A to Z</option>
+          <option value="byTitleDesc">Name: Z to A</option>
+          <option value="byPriceCentsAsc">Price: Low to high</option>
+          <option value="byPriceCentsDesc">Price: High to low</option>
+          <option value="byAvailableSeatsDesc">Most tickets available</option>
         </select>
-
-        <label className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700">
+        <label className="flex items-center gap-3 rounded-xl border border-slate-200 px-4 py-3 text-sm text-slate-700">
           <input
             type="checkbox"
             checked={availableOnly}
-            onChange={(e) => setAvailableOnly(e.target.checked)}
-            className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+            onChange={(event) => setAvailableOnly(event.target.checked)}
+            className="h-4 w-4 rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
           />
-          Available seats only
+          Tickets available
         </label>
       </div>
 
-      <ul className="mt-4 divide-y divide-slate-100">
-        {visibleEvents.length === 0 ? (
-          <li className="py-8 text-center text-sm text-slate-500">
-            No matching events found.
-          </li>
-        ) : (
-          visibleEvents.map((ev) => (
-            <li
-              key={ev.id}
-              className="flex flex-wrap items-center justify-between gap-4 py-3.5"
+      {visibleEvents.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-12 text-center">
+          <h2 className="text-lg font-bold text-slate-900">
+            {events.length === 0
+              ? "New events are on the way"
+              : "No events match your search"}
+          </h2>
+          <p className="mt-2 text-sm text-slate-500">
+            {events.length === 0
+              ? "Check back soon to see what’s happening near you."
+              : "Try another search or adjust your filters."}
+          </p>
+        </div>
+      ) : (
+        <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
+          {visibleEvents.map((event, index) => (
+            <article
+              key={event.id}
+              className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm transition hover:-translate-y-1 hover:shadow-lg"
             >
-              <div>
-                <p className="font-medium text-slate-900">{ev.title}</p>
-                <p className="text-xs text-slate-500">
-                  {ev.venue || "Venue TBA"} ·{" "}
-                  {typeof ev.priceCents === "number"
-                    ? `${formatCents(ev.priceCents)} (${ev.priceCents} cents)`
-                    : "Tiered pricing"}{" "}
-                  · {ev.availableSeats ?? 0} seats left
+              <div
+                className={`relative h-36 overflow-hidden ${
+                  index % 3 === 0
+                    ? "bg-gradient-to-br from-emerald-800 to-teal-500"
+                    : index % 3 === 1
+                      ? "bg-gradient-to-br from-indigo-800 to-violet-500"
+                      : "bg-gradient-to-br from-orange-700 to-rose-400"
+                }`}
+              >
+                <div className="absolute -right-6 -top-12 h-44 w-44 rounded-full border-[24px] border-white/15" />
+                <p className="absolute bottom-4 left-4 rounded-full bg-black/20 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur">
+                  {event.city || event.venue || "Event"}
                 </p>
               </div>
-              {onSelectEvent && (
+              <div className="p-5">
+                <p className="text-xs font-semibold text-emerald-800">
+                  {formatDate(event.startsAt)}
+                </p>
+                <h2 className="mt-2 text-lg font-bold text-slate-950">
+                  {event.title}
+                </h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  {event.venue || event.city || "Venue details to follow"}
+                </p>
+                <div className="mt-5 flex items-center justify-between gap-3 border-t border-slate-100 pt-4">
+                  <div>
+                    <p className="text-xs text-slate-500">Tickets from</p>
+                    <p className="font-bold text-slate-950">
+                      {formatNaira(event.priceCents ?? 0)}
+                    </p>
+                  </div>
+                  <span className="text-xs text-slate-500">
+                    {event.availableSeats ?? 0} tickets left
+                  </span>
+                </div>
                 <button
                   type="button"
-                  onClick={() => onSelectEvent(ev)}
-                  className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-indigo-700"
+                  onClick={() => onSelectEvent?.(event)}
+                  className="mt-4 w-full rounded-xl bg-emerald-700 px-4 py-3 text-sm font-bold text-white transition hover:bg-emerald-800"
                 >
-                  Select
+                  Choose tickets
                 </button>
-              )}
-            </li>
-          ))
-        )}
-      </ul>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
     </section>
   );
 }
