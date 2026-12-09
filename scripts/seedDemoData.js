@@ -118,12 +118,7 @@ const DEMO_CITIES = [
 
 const DEMO_EVENTS = DEMO_CITIES.flatMap((city, cityIndex) =>
   EVENT_SERIES.map((series, seriesIndex) => ({
-    title:
-      city.name === "Abuja" && series.name === "Arts Festival"
-        ? "[Demo] Abuja Arts Festival"
-        : city.name === "Ibadan" && series.name === "Food and Music Fair"
-          ? "[Demo] Ibadan Food and Music Fair"
-          : `[Demo] ${city.name} ${series.name}`,
+    title: `${city.name} ${series.name}`,
     city: city.name,
     venue: city.venues[series.venueIndex],
     daysFromNow: 30 + cityIndex * 3 + seriesIndex * 2,
@@ -132,14 +127,18 @@ const DEMO_EVENTS = DEMO_CITIES.flatMap((city, cityIndex) =>
 );
 
 export async function seedDemoData(
-  dataFile = process.env.DATA_FILE ?? DEFAULT_DATA_FILE
+  dataFile = process.env.DATA_FILE ?? DEFAULT_DATA_FILE,
+  { allowExistingEvents = false } = {}
 ) {
   const repository = createFileRepository({ filePath: dataFile });
   await repository.load();
   const existingEvents = repository.listEvents();
   const demoTitles = new Set(DEMO_EVENTS.map((event) => event.title));
 
-  if (existingEvents.some((event) => !demoTitles.has(event.title))) {
+  if (
+    !allowExistingEvents &&
+    existingEvents.some((event) => !demoTitles.has(event.title))
+  ) {
     throw new Error(
       "Demo data was not added because this event file already contains non-demo events."
     );
@@ -184,7 +183,9 @@ export async function seedDemoData(
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const seededTitles = await seedDemoData();
+    const seededTitles = await seedDemoData(undefined, {
+      allowExistingEvents: process.argv.includes("--merge"),
+    });
     console.log(
       `Demo catalog ready: ${seededTitles.length} events, each with ticket options.`
     );
